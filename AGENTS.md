@@ -43,7 +43,7 @@
 
 - [matterclient](https://github.com/matterbridge/matterclient) is the primary reference implementation, with [msteamsclient](https://github.com/matterbridge/msteamsclient), [matrixclient](https://github.com/matterbridge/matrixclient), [slackclient](https://github.com/matterbridge/slackclient), and [rocketchatclient](https://github.com/matterbridge/rocketchatclient) as secondary references. `signalclient` should mirror `matterclient`'s public API, semantics, logging levels (e.g. `SetLogLevel` / `SetLogAPICalls`, where `"warn"` shows API calls), and naming as closely as possible.
 - Before changing or adding behaviour, check how matterclient does it and follow it unless the Signal protocol requires otherwise; document any deliberate difference in a comment.
-- Consumers (e.g. matterircd `bridge/signalchat` vs `bridge/mattermost`) should be able to treat both clients the same way, so fix differences here rather than working around them downstream.
+- Consumers (e.g. matterircd `bridge/signal` vs `bridge/mattermost`) should be able to treat both clients the same way, so fix differences here rather than working around them downstream.
 
 ## When Reviewing Pull Requests
 
