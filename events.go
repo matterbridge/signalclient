@@ -115,6 +115,13 @@ func (c *Client) resolveDeleteForMeAuthor(m *signalpb.AddressableMessage, ownACI
 		return a
 	}
 
+	if b := m.GetAuthorServiceIdBinary(); len(b) == 16 {
+		u, err := uuid.FromBytes(b)
+		if err == nil {
+			return u.String()
+		}
+	}
+
 	if phone := m.GetAuthorE164(); phone != "" {
 		if u := c.GetUser(phone); u != nil && u.ACI != "" {
 			return u.ACI
@@ -135,6 +142,13 @@ func (c *Client) resolveDeleteForMeConv(conv *signalpb.ConversationIdentifier) (
 
 	if sid := conv.GetThreadServiceId(); sid != "" {
 		return sid, false
+	}
+
+	if b := conv.GetThreadServiceIdBinary(); len(b) == 16 {
+		u, err := uuid.FromBytes(b)
+		if err == nil {
+			return u.String(), false
+		}
 	}
 
 	if phone := conv.GetThreadE164(); phone != "" {
