@@ -5,6 +5,7 @@ package signalclient
 import (
 	"io"
 	"strings"
+	"time"
 
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/rs/zerolog"
@@ -74,4 +75,19 @@ func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
 	var w io.Writer = logrusWriter{entry: apiEntry}
 
 	return zerolog.New(w)
+}
+
+func (c *Client) logAPICall(op string, start time.Time, err error) {
+	if c.apiLogger == nil {
+		return
+	}
+
+	dur := time.Since(start).Round(time.Millisecond)
+	if err != nil {
+		c.apiLogger.Errorf("%s failed (%s): %v", op, dur, err)
+
+		return
+	}
+
+	c.apiLogger.Warnf("%s (%s)", op, dur)
 }

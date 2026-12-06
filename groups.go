@@ -252,7 +252,10 @@ func (c *Client) FetchGroup(ctx context.Context, groupID string) (*Group, error)
 		return nil, ErrNotLinked
 	}
 
+	start := time.Now()
 	grp, _, err := sm.RetrieveGroupByID(ctx, types.GroupIdentifier(groupID), 0)
+	c.logAPICall("RetrieveGroupByID", start, err)
+
 	if err != nil {
 		return nil, err
 	}
@@ -452,7 +455,10 @@ func (c *Client) applyGroupChange(ctx context.Context, groupID string, change *s
 		return ErrNotLinked
 	}
 
+	start := time.Now()
 	_, err := sm.UpdateGroup(ctx, change, types.GroupIdentifier(groupID))
+	c.logAPICall("UpdateGroup", start, err)
+
 	if err != nil {
 		return err
 	}
