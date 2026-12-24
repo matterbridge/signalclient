@@ -110,6 +110,8 @@ type Client struct {
 
 // New creates a new Signal client configured with cred.
 func New(cred Credentials) *Client {
+	configureSignalNetwork()
+
 	rootLogger, rootAPILogger := newLoggers()
 	logger := rootLogger.WithFields(logrus.Fields{"prefix": "signalclient"})
 	apiLogger := rootAPILogger.WithFields(logrus.Fields{"prefix": "signalclient: API"})
@@ -178,6 +180,8 @@ func (c *Client) Me() *User {
 //
 //nolint:funlen
 func (c *Client) Login(ctx context.Context) error {
+	configureSignalNetwork()
+
 	if strings.TrimSpace(c.cred.StatePath) == "" {
 		return errors.New("signalclient: StatePath must be configured")
 	}
