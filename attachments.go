@@ -12,12 +12,16 @@ import (
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
 )
 
+const signalAttachmentKeyLen = 64
+
 type attachmentRef struct {
 	ptr *signalpb.AttachmentPointer
 }
 
 func (r attachmentRef) valid() bool {
-	return r.ptr != nil && (r.ptr.GetCdnId() != 0 || r.ptr.GetCdnKey() != "")
+	return r.ptr != nil &&
+		(r.ptr.GetCdnId() != 0 || r.ptr.GetCdnKey() != "") &&
+		len(r.ptr.GetKey()) == signalAttachmentKeyLen
 }
 
 func attachmentPointerID(ptr *signalpb.AttachmentPointer) string {
@@ -33,7 +37,7 @@ func attachmentPointerID(ptr *signalpb.AttachmentPointer) string {
 }
 
 func newAttachmentRef(ptr *signalpb.AttachmentPointer) attachmentRef {
-	if ptr == nil || (ptr.GetCdnId() == 0 && ptr.GetCdnKey() == "") {
+	if ptr == nil || (ptr.GetCdnId() == 0 && ptr.GetCdnKey() == "") || len(ptr.GetKey()) != signalAttachmentKeyLen {
 		return attachmentRef{}
 	}
 
@@ -70,19 +74,27 @@ func (c *Client) DownloadAttachment(ctx context.Context, att Attachment) ([]byte
 		return nil, ErrAttachmentNotDownloadable
 	}
 
-	if ctx == nil {
-		ctx = context.Background()
-	}
-
 	c.RLock()
 	sm := c.sm
 	dlFn := c.downloadAttachmentFunc
+	sessionCtx := c.Ctx
 	apiLogger := c.apiLogger
 	closing := c.closing.Load()
 	c.RUnlock()
 
 	if closing {
 		return nil, errors.New("signalclient: client is logged out")
+	}
+
+	if sessionCtx != nil {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithCancel(ctx)
+		defer cancel()
+
+		// Propagate session logout cancellation from c.Ctx onto the caller's context.
+		stop := context.AfterFunc(sessionCtx, cancel) //nolint:contextcheck
+		defer stop()
 	}
 
 	if dlFn != nil {
