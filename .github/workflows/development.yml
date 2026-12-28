@@ -93,7 +93,7 @@ jobs:
         if: steps.cache-restore.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang cmake g++ libclang-dev protobuf-compiler zlib1g-dev
+          sudo apt-get install -y --no-install-recommends clang cmake g++ libclang-dev libprotobuf-dev make protobuf-compiler zlib1g-dev
           sh build-libsignal.sh build
 
       - name: Save libsignal cache
