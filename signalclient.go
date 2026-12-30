@@ -449,6 +449,45 @@ func (c *Client) enterWorker() bool {
 	return true
 }
 
+func bindSessionContext(ctx, sessionCtx context.Context) (context.Context, func()) {
+	if sessionCtx == nil || sessionCtx == ctx {
+		return ctx, func() {}
+	}
+
+	boundCtx, cancel := context.WithCancel(ctx)
+	// Propagate session logout cancellation from c.Ctx onto the caller's context.
+	stop := context.AfterFunc(sessionCtx, cancel)
+
+	return boundCtx, func() {
+		stop()
+		cancel()
+	}
+}
+
+func (c *Client) enterSessionSMCall(ctx context.Context) (context.Context, *signalmeow.Client, func(), error) {
+	if !c.enterWorker() {
+		return nil, nil, nil, ErrNotLinked
+	}
+
+	c.RLock()
+	sm := c.sm
+	sessionCtx := c.Ctx
+	c.RUnlock()
+
+	if sm == nil {
+		c.wg.Done()
+
+		return nil, nil, nil, ErrNotLinked
+	}
+
+	callCtx, stop := bindSessionContext(ctx, sessionCtx)
+
+	return callCtx, sm, func() {
+		stop()
+		c.wg.Done()
+	}, nil
+}
+
 func (c *Client) goTracked(fn func()) bool {
 	if !c.enterWorker() {
 		return false
@@ -854,6 +893,10 @@ func (c *Client) handleConnectionStatus(ctx context.Context, status signalmeow.S
 }
 
 func (c *Client) handleSessionLoggedOut(cause error) {
+	if c.sessionExpired.Load() {
+		return
+	}
+
 	err := ErrAuthExpired
 	if cause != nil && !errors.Is(cause, ErrAuthExpired) {
 		err = fmt.Errorf("%w: %w", ErrAuthExpired, cause)
@@ -861,7 +904,9 @@ func (c *Client) handleSessionLoggedOut(cause error) {
 		err = cause
 	}
 
-	c.authExpiredErr.CompareAndSwap(nil, &err)
+	if !c.authExpiredErr.CompareAndSwap(nil, &err) {
+		return
+	}
 
 	if !c.sessionExpired.CompareAndSwap(false, true) {
 		return

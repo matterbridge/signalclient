@@ -255,6 +255,15 @@ func TestDownloadAttachmentMaxBytes(t *testing.T) {
 		t.Fatalf("declared overflow: err=%v called=%v", err, called)
 	}
 
+	// Zeroed outer att.Size with ptr.Size > maxBytes still rejects before calling downloader.
+	zeroedAtt := post.Attachments[0]
+	zeroedAtt.Size = 0
+
+	_, err = c.DownloadAttachmentMaxBytes(context.Background(), zeroedAtt, 100)
+	if !errors.Is(err, ErrAttachmentTooLarge) || called {
+		t.Fatalf("pointer size overflow: err=%v called=%v", err, called)
+	}
+
 	// Spoofed Size=0 with decrypted len > maxBytes returns ErrAttachmentTooLarge.
 	_, err = c.DownloadAttachmentMaxBytes(context.Background(), post.Attachments[1], 100)
 	if !errors.Is(err, ErrAttachmentTooLarge) || !called {
@@ -570,9 +579,18 @@ func TestSignalAttachmentLimitTransportShortChunkedAndPassthrough(t *testing.T) 
 		t.Fatalf("unlimited read failed: len=%d err=%v", len(got), readErr)
 	}
 
-	// 3xx redirects with 0-byte bodies must pass through so http.Client can follow them.
+	// 3xx redirects with a Location header and 0-byte body pass through so http.Client can follow them.
 	redirBody := &signalCountingBody{}
-	redirTr := newSignalTestLimitTransport(http.StatusFound, 0, redirBody)
+	redirTr := &signalAttachmentLimitTransport{
+		base: signalRoundTripFunc(func(_ *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode:    http.StatusFound,
+				ContentLength: 0,
+				Header:        http.Header{"Location": {"https://cdn2.signal.org/attachments/target"}},
+				Body:          redirBody,
+			}, nil
+		}),
+	}
 	redirReq, _ := http.NewRequestWithContext(
 		context.WithValue(context.Background(), attachmentSizeGuardKey{}, &attachmentSizeGuard{wireLimit: 1024}),
 		http.MethodGet,
@@ -582,10 +600,54 @@ func TestSignalAttachmentLimitTransportShortChunkedAndPassthrough(t *testing.T) 
 
 	redirResp, err := redirTr.RoundTrip(redirReq)
 	if err != nil || redirResp == nil {
-		t.Fatalf("expected 302 redirect passthrough, got resp=%v err=%v", redirResp, err)
+		t.Fatalf("expected 302 redirect with Location passthrough, got resp=%v err=%v", redirResp, err)
 	}
 
 	_ = redirResp.Body.Close()
+
+	// Unfollowed 3xx responses (300, 304, Location-less 302) reach signalmeow's decrypt path
+	// and must still be rejected when shorter than 48 bytes.
+	for _, status := range []int{http.StatusMultipleChoices, http.StatusNotModified, http.StatusFound} {
+		unfollowedBody := &signalCountingBody{}
+		unfollowedTr := newSignalTestLimitTransport(status, 0, unfollowedBody)
+		unfollowedReq, _ := http.NewRequestWithContext(
+			context.WithValue(context.Background(), attachmentSizeGuardKey{}, &attachmentSizeGuard{wireLimit: 1024}),
+			http.MethodGet,
+			"https://cdn.signal.org/attachments/unfollowed",
+			nil,
+		)
+
+		unfollowedResp, unfollowedErr := unfollowedTr.RoundTrip(unfollowedReq)
+		if unfollowedResp != nil {
+			_ = unfollowedResp.Body.Close()
+		}
+
+		if !errors.Is(unfollowedErr, errAttachmentTooShort) {
+			t.Fatalf("unfollowed status=%d: got err=%v, want errAttachmentTooShort", status, unfollowedErr)
+		}
+	}
+
+	// Known Content-Length >= 48 that truncates to < 48 bytes before EOF must fail with errAttachmentTooShort.
+	truncBody := &signalCountingBody{data: bytes.Repeat([]byte("T"), 10)}
+	truncTr := newSignalTestLimitTransport(http.StatusOK, 100, truncBody)
+	truncReq, _ := http.NewRequestWithContext(
+		context.WithValue(context.Background(), attachmentSizeGuardKey{}, &attachmentSizeGuard{wireLimit: 1024}),
+		http.MethodGet,
+		"https://cdn.signal.org/attachments/truncated",
+		nil,
+	)
+
+	truncResp, err := truncTr.RoundTrip(truncReq)
+	if err != nil {
+		t.Fatalf("truncated RoundTrip unexpected error: %v", err)
+	}
+
+	_, truncErr := io.ReadAll(truncResp.Body)
+	_ = truncResp.Body.Close()
+
+	if !errors.Is(truncErr, errAttachmentTooShort) {
+		t.Fatalf("truncated known-Content-Length read: got err=%v, want errAttachmentTooShort", truncErr)
+	}
 }
 
 func TestDownloadAttachmentUnlimitedAttachesSizeGuard(t *testing.T) {

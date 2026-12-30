@@ -387,18 +387,24 @@ func TestSignalClientLogoutWaitsForWorkersBeforeStopReceiveLoops(t *testing.T) {
 
 	<-workerStarted
 
-	// Concurrent WsPing calls during Logout must not race with StopReceiveLoops niling sm.AuthedWS.
+	// Concurrent WsPing calls throughout Logout (including StopReceiveLoops)
+	// must not race with StopReceiveLoops niling sm.AuthedWS.
+	var logoutDone atomic.Bool
+
 	pingDone := make(chan struct{})
 
 	go func() {
 		defer close(pingDone)
 
-		for range 50 {
+		for !logoutDone.Load() {
 			_ = c.WsPing(t.Context())
 		}
 	}()
 
 	err := c.Logout(t.Context())
+
+	logoutDone.Store(true)
+
 	if err != nil {
 		t.Fatalf("Logout() error = %v", err)
 	}
@@ -412,6 +418,75 @@ func TestSignalClientLogoutWaitsForWorkersBeforeStopReceiveLoops(t *testing.T) {
 	if stopCalledEarly.Load() || authedWSWasNil.Load() {
 		t.Fatalf("StopReceiveLoops ran before tracked workers exited (stopEarly=%v authedWSNil=%v)",
 			stopCalledEarly.Load(), authedWSWasNil.Load())
+	}
+}
+
+func TestSignalClientLogoutCancelsAndWaitsForSynchronousFetchGroup(t *testing.T) {
+	c := New(Credentials{})
+
+	loginCtx, cancel := context.WithCancel(t.Context())
+	sm := &signalmeow.Client{
+		AuthedWS: &web.SignalWebsocket{},
+	}
+
+	var stopCalled atomic.Bool
+
+	c.stopReceiveLoopsFunc = func(cli *signalmeow.Client) error {
+		stopCalled.Store(true)
+
+		cli.AuthedWS = nil
+
+		return nil
+	}
+
+	fetchStarted := make(chan struct{})
+
+	var stopBeforeFetchExit atomic.Bool
+
+	c.fetchGroupFunc = func(ctx context.Context, _ string) (*Group, error) {
+		close(fetchStarted)
+		<-ctx.Done()
+		time.Sleep(15 * time.Millisecond)
+
+		if stopCalled.Load() {
+			stopBeforeFetchExit.Store(true)
+		}
+
+		return nil, ctx.Err()
+	}
+
+	c.Lock()
+	c.Ctx = loginCtx
+	c.loginCancel = cancel
+	c.sm = sm
+	c.Unlock()
+
+	fetchErrCh := make(chan error, 1)
+
+	go func() {
+		_, err := c.FetchGroup(t.Context(), "grp-1")
+		fetchErrCh <- err
+	}()
+
+	<-fetchStarted
+
+	err := c.Logout(t.Context())
+	if err != nil {
+		t.Fatalf("Logout() error = %v", err)
+	}
+
+	select {
+	case fetchErr := <-fetchErrCh:
+		if !errors.Is(fetchErr, context.Canceled) {
+			t.Fatalf("expected FetchGroup context.Canceled on Logout, got %v", fetchErr)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("FetchGroup did not exit on Logout")
+	}
+
+	if !stopCalled.Load() || stopBeforeFetchExit.Load() {
+		t.Fatalf("expected StopReceiveLoops after FetchGroup exited (stopCalled=%v early=%v)",
+			stopCalled.Load(), stopBeforeFetchExit.Load())
 	}
 }
 

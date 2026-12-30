@@ -47,9 +47,27 @@ func (t *signalAttachmentLimitTransport) CloseIdleConnections() {
 	}
 }
 
-func isGuardedSignalDownloadStatus(statusCode int) bool {
-	return (statusCode >= http.StatusOK && statusCode < http.StatusMultipleChoices) ||
-		statusCode == http.StatusBadRequest
+func isFollowedRedirect(resp *http.Response) bool {
+	switch resp.StatusCode {
+	case http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusSeeOther,
+		http.StatusTemporaryRedirect,
+		http.StatusPermanentRedirect:
+		return resp.Header.Get("Location") != ""
+	default:
+		return false
+	}
+}
+
+func isGuardedSignalDownloadResponse(resp *http.Response) bool {
+	// signalmeow.DownloadAttachment only treats StatusCode > 400 as an HTTP error
+	// and attempts to read/decrypt every 200..400 response returned by http.Client.
+	if resp.StatusCode < http.StatusOK || resp.StatusCode > http.StatusBadRequest {
+		return false
+	}
+
+	return !isFollowedRedirect(resp)
 }
 
 func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -63,7 +81,7 @@ func (t *signalAttachmentLimitTransport) RoundTrip(req *http.Request) (*http.Res
 		return resp, err
 	}
 
-	if req.Method != http.MethodGet || !isGuardedSignalDownloadStatus(resp.StatusCode) {
+	if req.Method != http.MethodGet || !isGuardedSignalDownloadResponse(resp) {
 		return resp, nil
 	}
 
@@ -233,21 +251,6 @@ func (c *Client) DownloadAttachment(ctx context.Context, att Attachment) ([]byte
 	return c.DownloadAttachmentMaxBytes(ctx, att, 0)
 }
 
-func bindSessionDownloadContext(ctx, sessionCtx context.Context) (context.Context, func()) {
-	if sessionCtx == nil {
-		return ctx, func() {}
-	}
-
-	dlCtx, cancel := context.WithCancel(ctx)
-	// Propagate session logout cancellation from c.Ctx onto the caller's context.
-	stop := context.AfterFunc(sessionCtx, cancel)
-
-	return dlCtx, func() {
-		stop()
-		cancel()
-	}
-}
-
 func withAttachmentSizeGuard(ctx context.Context, maxBytes int64) (context.Context, *attachmentSizeGuard) {
 	// Always attach the guard (with wireLimit == 0 when maxBytes <= 0) so
 	// signalAttachmentLimitTransport still enforces the minimum encrypted
@@ -311,7 +314,7 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 		return nil, errors.New("signalclient: client is logged out")
 	}
 
-	ctx, stop := bindSessionDownloadContext(ctx, sessionCtx)
+	ctx, stop := bindSessionContext(ctx, sessionCtx)
 	defer stop()
 
 	ctx, guard := withAttachmentSizeGuard(ctx, maxBytes)
