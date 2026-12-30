@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 )
 
 func sampleSignalAttachmentKey() []byte {
@@ -407,5 +408,211 @@ func TestSignalAttachmentLimitTransportPassthroughAndCloseIdle(t *testing.T) {
 
 	if closeRT.closed != 1 {
 		t.Fatalf("expected CloseIdleConnections forwarded once, got %d", closeRT.closed)
+	}
+}
+
+func TestAttachmentInvalidCDNNumberRejected(t *testing.T) {
+	if len(web.CDNHosts) != 4 {
+		t.Fatalf("unexpected web.CDNHosts length %d; update test bounds", len(web.CDNHosts))
+	}
+
+	key := sampleSignalAttachmentKey()
+	validMaxCDN := uint32(3)
+	offByOneCDN := uint32(4)
+	outOfRangeCDN := uint32(9)
+
+	dm := &signalpb.DataMessage{
+		Timestamp: new(uint64(1712345678903)),
+		Attachments: []*signalpb.AttachmentPointer{
+			{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnId{CdnId: 100},
+				CdnNumber:            &validMaxCDN,
+				Key:                  bytes.Clone(key),
+			},
+			{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnId{CdnId: 101},
+				CdnNumber:            &offByOneCDN,
+				Key:                  bytes.Clone(key),
+			},
+			{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnId{CdnId: 102},
+				CdnNumber:            &outOfRangeCDN,
+				Key:                  bytes.Clone(key),
+			},
+		},
+	}
+
+	post := dataMessageToChatMessage(dm, "conv-1", "sender-1", false, false)
+	if len(post.Attachments) != 3 {
+		t.Fatalf("expected 3 attachments, got %d", len(post.Attachments))
+	}
+
+	if !post.Attachments[0].Downloadable() {
+		t.Fatalf("expected CdnNumber=%d to be downloadable", validMaxCDN)
+	}
+
+	if post.Attachments[1].Downloadable() {
+		t.Fatalf("expected CdnNumber=%d (len(CDNHosts)) not to be downloadable", offByOneCDN)
+	}
+
+	if post.Attachments[2].Downloadable() {
+		t.Fatalf("expected CdnNumber=%d not to be downloadable", outOfRangeCDN)
+	}
+
+	c := New(Credentials{})
+
+	var called bool
+
+	c.downloadAttachmentFunc = func(_ context.Context, _ *signalpb.AttachmentPointer) ([]byte, error) {
+		called = true
+
+		return []byte("unexpected"), nil
+	}
+
+	// Manually crafted attachmentRef with CdnNumber == len(CDNHosts) must also be rejected.
+	crafted := Attachment{
+		ID: "101",
+		ref: attachmentRef{
+			ptr: &signalpb.AttachmentPointer{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnId{CdnId: 101},
+				CdnNumber:            &offByOneCDN,
+				Key:                  bytes.Clone(key),
+			},
+		},
+	}
+
+	for _, att := range []Attachment{post.Attachments[1], post.Attachments[2], crafted} {
+		_, err := c.DownloadAttachmentMaxBytes(context.Background(), att, 1024)
+		if !errors.Is(err, ErrAttachmentNotDownloadable) || called {
+			t.Fatalf("expected ErrAttachmentNotDownloadable without downloader call, got err=%v called=%v", err, called)
+		}
+	}
+}
+
+func TestSignalAttachmentLimitTransportShortContentLengthRejected(t *testing.T) {
+	// Content-Length < IV+MAC (48 bytes) must be rejected before reading body,
+	// both when wireLimit > 0 and when wireLimit == 0 (maxBytes == 0).
+	for _, wireLimit := range []int64{0, 1024} {
+		for _, status := range []int{http.StatusOK, http.StatusBadRequest} {
+			for _, length := range []int{0, 16, 31, signalMinEncryptedAttachmentBytes - 1} {
+				body := &signalCountingBody{data: bytes.Repeat([]byte("S"), length)}
+				tr := newSignalTestLimitTransport(status, int64(length), body)
+				guard := &attachmentSizeGuard{wireLimit: wireLimit}
+				req, _ := http.NewRequestWithContext(
+					context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard),
+					http.MethodGet,
+					"https://cdn.signal.org/attachments/short",
+					nil,
+				)
+
+				resp, err := tr.RoundTrip(req)
+				if resp != nil {
+					_ = resp.Body.Close()
+				}
+
+				if !errors.Is(err, errAttachmentTooShort) || body.reads != 0 {
+					t.Fatalf("wireLimit=%d status=%d len=%d: got err=%v reads=%d, want errAttachmentTooShort with 0 reads",
+						wireLimit, status, length, err, body.reads)
+				}
+			}
+		}
+	}
+}
+
+func TestSignalAttachmentLimitTransportShortChunkedAndPassthrough(t *testing.T) {
+	// Chunked responses (Content-Length == -1) delivering < 48 bytes must fail at EOF.
+	for _, wireLimit := range []int64{0, 1024} {
+		for _, length := range []int{0, 10, 31, signalMinEncryptedAttachmentBytes - 1} {
+			body := &signalCountingBody{data: bytes.Repeat([]byte("C"), length)}
+			tr := newSignalTestLimitTransport(http.StatusOK, -1, body)
+			guard := &attachmentSizeGuard{wireLimit: wireLimit}
+			req, _ := http.NewRequestWithContext(
+				context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard),
+				http.MethodGet,
+				"https://cdn.signal.org/attachments/short-chunked",
+				nil,
+			)
+
+			resp, err := tr.RoundTrip(req)
+			if err != nil {
+				t.Fatalf("chunked RoundTrip unexpected error: %v", err)
+			}
+
+			_, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+
+			if !errors.Is(readErr, errAttachmentTooShort) {
+				t.Fatalf("chunked wireLimit=%d len=%d: got err=%v, want errAttachmentTooShort", wireLimit, length, readErr)
+			}
+		}
+	}
+
+	// Unlimited download (wireLimit == 0) with >= 48 bytes passes through without truncation.
+	validBody := &signalCountingBody{data: bytes.Repeat([]byte("V"), 2048)}
+	tr := newSignalTestLimitTransport(http.StatusOK, -1, validBody)
+	guard := &attachmentSizeGuard{wireLimit: 0}
+	req, _ := http.NewRequestWithContext(
+		context.WithValue(context.Background(), attachmentSizeGuardKey{}, guard),
+		http.MethodGet,
+		"https://cdn.signal.org/attachments/unlimited",
+		nil,
+	)
+
+	resp, err := tr.RoundTrip(req)
+	if err != nil {
+		t.Fatalf("unlimited RoundTrip unexpected error: %v", err)
+	}
+
+	got, readErr := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+
+	if readErr != nil || len(got) != 2048 {
+		t.Fatalf("unlimited read failed: len=%d err=%v", len(got), readErr)
+	}
+
+	// 3xx redirects with 0-byte bodies must pass through so http.Client can follow them.
+	redirBody := &signalCountingBody{}
+	redirTr := newSignalTestLimitTransport(http.StatusFound, 0, redirBody)
+	redirReq, _ := http.NewRequestWithContext(
+		context.WithValue(context.Background(), attachmentSizeGuardKey{}, &attachmentSizeGuard{wireLimit: 1024}),
+		http.MethodGet,
+		"https://cdn.signal.org/attachments/redir",
+		nil,
+	)
+
+	redirResp, err := redirTr.RoundTrip(redirReq)
+	if err != nil || redirResp == nil {
+		t.Fatalf("expected 302 redirect passthrough, got resp=%v err=%v", redirResp, err)
+	}
+
+	_ = redirResp.Body.Close()
+}
+
+func TestDownloadAttachmentUnlimitedAttachesSizeGuard(t *testing.T) {
+	key := sampleSignalAttachmentKey()
+	post := dataMessageToChatMessage(&signalpb.DataMessage{
+		Timestamp: new(uint64(1712345678904)),
+		Attachments: []*signalpb.AttachmentPointer{
+			{
+				AttachmentIdentifier: &signalpb.AttachmentPointer_CdnKey{CdnKey: "cdn-unlimited"},
+				Key:                  bytes.Clone(key),
+			},
+		},
+	}, "conv-1", "sender-1", false, false)
+
+	c := New(Credentials{})
+
+	var sawGuard bool
+
+	c.downloadAttachmentFunc = func(ctx context.Context, _ *signalpb.AttachmentPointer) ([]byte, error) {
+		guard, ok := ctx.Value(attachmentSizeGuardKey{}).(*attachmentSizeGuard)
+		sawGuard = ok && guard != nil && guard.wireLimit == 0
+
+		return []byte("ok"), nil
+	}
+
+	got, err := c.DownloadAttachment(context.Background(), post.Attachments[0])
+	if err != nil || string(got) != "ok" || !sawGuard {
+		t.Fatalf("DownloadAttachment unlimited guard check failed: got=%q err=%v sawGuard=%v", got, err, sawGuard)
 	}
 }
