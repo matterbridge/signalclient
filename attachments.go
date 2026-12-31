@@ -298,13 +298,23 @@ func (c *Client) downloadSignalPointerTracked(
 	start := time.Now()
 
 	data, err := downloadSignalPointer(ctx, sm, dlFn, apiLogger, ptr)
-	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
+	tooLarge := (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge)
+
+	if tooLarge {
 		err = ErrAttachmentTooLarge
 		data = nil
 	}
 
 	if hasBackend {
-		c.logAPICall("DownloadAttachment", start, err)
+		if tooLarge {
+			c.recordAPICall(time.Since(start), nil)
+
+			if c.apiLogger != nil {
+				c.apiLogger.Debugf("DownloadAttachment #0 aborted (%s): %v", time.Since(start).Round(time.Millisecond), err)
+			}
+		} else {
+			c.logAPICall("DownloadAttachment", start, err)
+		}
 	}
 
 	return data, err

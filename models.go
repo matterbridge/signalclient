@@ -35,7 +35,9 @@ var ErrAttachmentNotDownloadable = errors.New("signalclient: attachment has no d
 // ErrAttachmentTooLarge is returned when a Signal attachment exceeds the configured maximum allowed byte size.
 var ErrAttachmentTooLarge = errors.New("signalclient: attachment exceeds maximum allowed size")
 
-// APIStats captures cumulative outbound Signal RPC/API call statistics for a Client.
+// APIStats captures cumulative outbound Signal RPC/API call statistics for a
+// Client (excluding signalmeow's internal StorageSync requests, which do not
+// surface per-request counts or errors).
 type APIStats struct {
 	Calls      int64
 	Errors     int64
