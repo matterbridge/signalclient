@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"sync/atomic"
+	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow/protobuf/signalpb"
@@ -285,6 +286,30 @@ func downloadSignalPointer(
 	return signalmeow.DownloadAttachmentWithPointer(ctx, ptr, nil, nil)
 }
 
+func (c *Client) downloadSignalPointerTracked(
+	ctx context.Context,
+	sm *signalmeow.Client,
+	dlFn func(context.Context, *signalpb.AttachmentPointer) ([]byte, error),
+	apiLogger *logrus.Entry,
+	ptr *signalpb.AttachmentPointer,
+	guard *attachmentSizeGuard,
+) ([]byte, error) {
+	hasBackend := dlFn != nil || sm != nil
+	start := time.Now()
+
+	data, err := downloadSignalPointer(ctx, sm, dlFn, apiLogger, ptr)
+	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
+		err = ErrAttachmentTooLarge
+		data = nil
+	}
+
+	if hasBackend {
+		c.logAPICall("DownloadAttachment", start, err)
+	}
+
+	return data, err
+}
+
 // DownloadAttachmentMaxBytes downloads and decrypts the given Signal attachment
 // from Signal's CDN, aborting before buffering oversized payloads when
 // maxBytes > 0.
@@ -319,11 +344,7 @@ func (c *Client) DownloadAttachmentMaxBytes(ctx context.Context, att Attachment,
 
 	ctx, guard := withAttachmentSizeGuard(ctx, maxBytes)
 
-	data, err := downloadSignalPointer(ctx, sm, dlFn, apiLogger, att.ref.ptr)
-	if (guard != nil && guard.exceeded.Load()) || errors.Is(err, ErrAttachmentTooLarge) {
-		return nil, ErrAttachmentTooLarge
-	}
-
+	data, err := c.downloadSignalPointerTracked(ctx, sm, dlFn, apiLogger, att.ref.ptr, guard)
 	if err != nil {
 		return nil, err
 	}
