@@ -4,12 +4,16 @@ package signalclient
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+
+	"github.com/coder/websocket"
 )
 
 func TestSuspendWatchdogLoop(t *testing.T) {
@@ -188,4 +192,110 @@ func TestHandleSuspendResumeGuards(t *testing.T) {
 			t.Fatal("suspendResetInFlight must be cleared when sm is nil")
 		}
 	})
+}
+
+func TestHandleConnectionStatusRoutineReconnectClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		event       signalmeow.SignalConnectionEvent
+		err         error
+		suspend     bool
+		wantRoutine bool
+	}{
+		{
+			name:        "going away idle timeout is routine",
+			event:       signalmeow.SignalConnectionEventDisconnected,
+			err:         fmt.Errorf("error in readLoop: %w", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "Connection Idle Timeout"}),
+			wantRoutine: true,
+		},
+		{
+			name:        "going away container shutdown is routine",
+			event:       signalmeow.SignalConnectionEventDisconnected,
+			err:         fmt.Errorf("error in readLoop: %w", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "Container being shut down"}),
+			wantRoutine: true,
+		},
+		{
+			name:        "service restart is routine",
+			event:       signalmeow.SignalConnectionEventDisconnected,
+			err:         fmt.Errorf("error in readLoop: %w", websocket.CloseError{Code: websocket.StatusServiceRestart, Reason: "restarting"}),
+			wantRoutine: true,
+		},
+		{
+			name:        "abnormal closure is not routine",
+			event:       signalmeow.SignalConnectionEventDisconnected,
+			err:         fmt.Errorf("error in readLoop: %w", websocket.CloseError{Code: websocket.StatusAbnormalClosure, Reason: "eof"}),
+			wantRoutine: false,
+		},
+		{
+			name:        "generic io error is not routine",
+			event:       signalmeow.SignalConnectionEventDisconnected,
+			err:         errors.New("use of closed network connection"),
+			wantRoutine: false,
+		},
+		{
+			name:        "going away during suspend reset is not routine",
+			event:       signalmeow.SignalConnectionEventDisconnected,
+			err:         fmt.Errorf("error in readLoop: %w", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "Going away"}),
+			suspend:     true,
+			wantRoutine: false,
+		},
+		{
+			name:        "error event with going away is not routine",
+			event:       signalmeow.SignalConnectionEventError,
+			err:         websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "Going away"},
+			wantRoutine: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := New(Credentials{})
+			c.connected.Store(true)
+			c.suspendResetInFlight.Store(tc.suspend)
+
+			cbCh := make(chan error, 1)
+			c.OnDisconnect = func(err error) {
+				cbCh <- err
+			}
+
+			c.handleConnectionStatus(t.Context(), signalmeow.SignalConnectionStatus{
+				Event: tc.event,
+				Err:   tc.err,
+			})
+
+			var msg *Message
+
+			select {
+			case msg = <-c.MessageChan:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for EventDisconnected")
+			}
+
+			if msg.Type != EventDisconnected {
+				t.Fatalf("expected EventDisconnected, got %v", msg.Type)
+			}
+
+			if got := errors.Is(msg.Err, ErrRoutineReconnect); got != tc.wantRoutine {
+				t.Fatalf("MessageChan ErrRoutineReconnect=%v, want %v (err=%v)", got, tc.wantRoutine, msg.Err)
+			}
+
+			var cbErr error
+
+			select {
+			case cbErr = <-cbCh:
+			case <-time.After(2 * time.Second):
+				t.Fatal("timed out waiting for OnDisconnect callback")
+			}
+
+			if got := errors.Is(cbErr, ErrRoutineReconnect); got != tc.wantRoutine {
+				t.Fatalf("OnDisconnect ErrRoutineReconnect=%v, want %v (err=%v)", got, tc.wantRoutine, cbErr)
+			}
+
+			if tc.err != nil && !errors.Is(cbErr, tc.err) {
+				t.Fatalf("expected original error preserved in %v", cbErr)
+			}
+		})
+	}
+
+	if wrapRoutineWSCloseError(nil) != nil {
+		t.Fatal("expected nil error to remain nil")
+	}
 }
