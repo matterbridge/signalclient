@@ -298,4 +298,93 @@ func TestHandleConnectionStatusRoutineReconnectClassification(t *testing.T) {
 	if wrapRoutineWSCloseError(nil) != nil {
 		t.Fatal("expected nil error to remain nil")
 	}
+
+	baseErr := fmt.Errorf("error in readLoop: %w", websocket.CloseError{Code: websocket.StatusGoingAway, Reason: "Going away"})
+	wrappedOnce := wrapRoutineWSCloseError(baseErr)
+
+	if !errors.Is(wrappedOnce, ErrRoutineReconnect) || !errors.Is(wrappedOnce, baseErr) {
+		t.Fatalf("expected wrapped error to match ErrRoutineReconnect and baseErr, got %v", wrappedOnce)
+	}
+
+	wrappedTwice := wrapRoutineWSCloseError(wrappedOnce)
+	if wrappedTwice != wrappedOnce {
+		t.Fatalf("expected wrapRoutineWSCloseError to be idempotent, got %v (want %v)", wrappedTwice, wrappedOnce)
+	}
+}
+
+func TestWatchConnectionStatusChannelClosed(t *testing.T) {
+	t.Run("closed status channel emits non-routine disconnect", func(t *testing.T) {
+		c := New(Credentials{})
+		c.connected.Store(true)
+		c.suspendResetInFlight.Store(true)
+
+		cbCh := make(chan error, 1)
+		c.OnDisconnect = func(err error) {
+			cbCh <- err
+		}
+
+		statusCh := make(chan signalmeow.SignalConnectionStatus)
+
+		c.wg.Add(1)
+
+		go c.watchConnectionStatus(t.Context(), statusCh)
+
+		close(statusCh)
+		c.wg.Wait()
+
+		if c.connected.Load() {
+			t.Fatal("expected connected=false after status channel closed")
+		}
+
+		if c.suspendResetInFlight.Load() {
+			t.Fatal("expected suspendResetInFlight=false after status channel closed")
+		}
+
+		var msg *Message
+
+		select {
+		case msg = <-c.MessageChan:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for EventDisconnected")
+		}
+
+		if msg.Type != EventDisconnected || msg.Err == nil {
+			t.Fatalf("expected EventDisconnected with non-nil error, got %+v", msg)
+		}
+
+		if errors.Is(msg.Err, ErrRoutineReconnect) {
+			t.Fatalf("expected closed status channel not to be ErrRoutineReconnect, got %v", msg.Err)
+		}
+
+		select {
+		case cbErr := <-cbCh:
+			if cbErr == nil || errors.Is(cbErr, ErrRoutineReconnect) {
+				t.Fatalf("expected non-routine callback error, got %v", cbErr)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for OnDisconnect callback")
+		}
+	})
+
+	t.Run("closed status channel after cancel emits nothing", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		c := New(Credentials{})
+		c.connected.Store(true)
+
+		statusCh := make(chan signalmeow.SignalConnectionStatus)
+
+		cancel()
+		c.wg.Add(1)
+
+		go c.watchConnectionStatus(ctx, statusCh)
+
+		close(statusCh)
+		c.wg.Wait()
+
+		select {
+		case msg := <-c.MessageChan:
+			t.Fatalf("expected no event after canceled context, got %+v", msg)
+		default:
+		}
+	})
 }
