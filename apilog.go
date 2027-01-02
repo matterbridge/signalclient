@@ -118,9 +118,10 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 // logrus loggers: WebSocket lifecycle events route to wsEntry (signalclient)
 // while RPC/HTTP and protocol internals route to apiEntry (signalclient: API).
 type logrusWriter struct {
-	wsEntry  *logrus.Entry
-	apiEntry *logrus.Entry
-	closing  *atomic.Bool
+	wsEntry    *logrus.Entry
+	apiEntry   *logrus.Entry
+	closing    *atomic.Bool
+	redactLogs *atomic.Int32
 }
 
 func logrusToZerologLevel(l logrus.Level) zerolog.Level {
@@ -188,7 +189,7 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 	// Fast zero-allocation path when neither WS routing nor benign-disconnect
 	// downgrading can apply (entryEnabled(w.apiEntry, target) is already true).
 	if w.wsEntry == nil && level != zerolog.ErrorLevel {
-		if formatted := formatSignalmeowLog(trimmed); formatted != "" {
+		if formatted := w.formatLine(trimmed); formatted != "" {
 			w.apiEntry.Log(target, formatted)
 		}
 
@@ -212,11 +213,25 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 		return origLen, nil
 	}
 
-	if formatted := formatSignalmeowLog(trimmed); formatted != "" {
+	if formatted := w.formatLine(trimmed); formatted != "" {
 		dest.Log(target, formatted)
 	}
 
 	return origLen, nil
+}
+
+func (w logrusWriter) formatLine(trimmed []byte) string {
+	if redactLevelFromAtomic(w.redactLogs) >= redactLevelAll {
+		var buf [48]byte
+
+		b := append(buf[:0], "["+signalmeowPrefix+"] [redacted, "...)
+		b = strconv.AppendInt(b, int64(len(trimmed)), 10)
+		b = append(b, "B]"...)
+
+		return string(b)
+	}
+
+	return formatSignalmeowLog(trimmed)
 }
 
 func (w logrusWriter) adjustWSLevel(level zerolog.Level, target logrus.Level, kind wsLifecycleKind, p []byte) logrus.Level {
@@ -566,8 +581,13 @@ func effectiveSessionZerologLevel(wsEntry, apiEntry *logrus.Entry) zerolog.Level
 	return lvl
 }
 
-func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
-	var w io.Writer = logrusWriter{apiEntry: apiEntry}
+func newZerologger(apiEntry *logrus.Entry, redactLogs ...*atomic.Int32) zerolog.Logger {
+	var rl *atomic.Int32
+	if len(redactLogs) > 0 {
+		rl = redactLogs[0]
+	}
+
+	var w io.Writer = logrusWriter{apiEntry: apiEntry, redactLogs: rl}
 
 	lvl := zerolog.ErrorLevel
 	if apiEntry != nil && apiEntry.Logger != nil {
@@ -577,11 +597,17 @@ func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
 	return zerolog.New(w).Level(lvl)
 }
 
-func newSessionZerologger(wsEntry, apiEntry *logrus.Entry, closing *atomic.Bool) zerolog.Logger {
+func newSessionZerologger(wsEntry, apiEntry *logrus.Entry, closing *atomic.Bool, redactLogs ...*atomic.Int32) zerolog.Logger {
+	var rl *atomic.Int32
+	if len(redactLogs) > 0 {
+		rl = redactLogs[0]
+	}
+
 	var w io.Writer = logrusWriter{
-		wsEntry:  wsEntry,
-		apiEntry: apiEntry,
-		closing:  closing,
+		wsEntry:    wsEntry,
+		apiEntry:   apiEntry,
+		closing:    closing,
+		redactLogs: rl,
 	}
 
 	return zerolog.New(w).Level(effectiveSessionZerologLevel(wsEntry, apiEntry))
@@ -596,7 +622,7 @@ func (c *Client) withLogCtx(ctx context.Context) context.Context {
 		return ctx
 	}
 
-	return newZerologger(c.apiLogger).WithContext(ctx)
+	return newZerologger(c.apiLogger, &c.redactLogs).WithContext(ctx)
 }
 
 const (
@@ -615,21 +641,25 @@ func (c *Client) logAPICallOnly(op string, attempt int, start time.Time, err err
 		return
 	}
 
-	dur := time.Since(start).Round(time.Millisecond)
-
 	if err != nil {
 		if op == "RetrieveGroupByID" && strings.Contains(err.Error(), "status: 403") {
-			c.apiLogger.Debugf("%s #%d forbidden (%s): %v", op, attempt, dur, err)
+			if entryEnabled(c.apiLogger, logrus.DebugLevel) {
+				c.apiLogger.Debugf("%s #%d forbidden (%s): %v", op, attempt, time.Since(start).Round(time.Millisecond), c.redactErr(err))
+			}
 
 			return
 		}
 
-		c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, dur, err)
+		if entryEnabled(c.apiLogger, logrus.ErrorLevel) {
+			c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, time.Since(start).Round(time.Millisecond), c.redactErr(err))
+		}
 
 		return
 	}
 
-	c.apiLogger.Warnf("%s #%d (%s)", op, attempt, dur)
+	if entryEnabled(c.apiLogger, logrus.WarnLevel) {
+		c.apiLogger.Warnf("%s #%d (%s)", op, attempt, time.Since(start).Round(time.Millisecond))
+	}
 }
 
 // retryAPICall executes fn with bounded exponential backoff on Signal HTTP 429
@@ -663,8 +693,8 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 			break
 		}
 
-		if c.apiLogger != nil {
-			c.apiLogger.Warnf("%s #%d retryable error, retrying in %s: %v", op, attempt, wait.Round(time.Millisecond), err)
+		if entryEnabled(c.apiLogger, logrus.WarnLevel) {
+			c.apiLogger.Warnf("%s #%d retryable error, retrying in %s: %v", op, attempt, wait.Round(time.Millisecond), c.redactErr(err))
 		}
 
 		timer := time.NewTimer(wait)
