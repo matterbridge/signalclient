@@ -3,13 +3,19 @@
 package signalclient
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/web"
 
 	prefixed "github.com/matterbridge/logrus-prefixed-formatter"
 	"github.com/rs/zerolog"
@@ -19,6 +25,62 @@ import (
 const (
 	logPrefix    = "signalclient"
 	apiLogPrefix = "signalclient: API"
+
+	signalmeowPrefix       = "signalmeow"
+	startReceiveLoopsScope = "start receive loops"
+	authedWSDisconnected   = "Authed websocket disconnected"
+	unauthedWSDisconnected = "Unauthed websocket disconnected"
+
+	jsonFieldAction  = "action"
+	jsonFieldLoop    = "loop"
+	jsonFieldHandler = "handler"
+)
+
+var (
+	zerologMessageKeyPrefix = []byte(`"message":"`)
+
+	// wsLifecycleMessages enumerates signalmeow WebSocket lifecycle messages
+	// routed to signalclient's base logger instead of the API logger. Values are
+	// true for disconnect messages eligible for benign-close severity downgrading.
+	wsLifecycleMessages = map[string]bool{
+		authedWSDisconnected:   true,
+		unauthedWSDisconnected: true,
+
+		"Unauthed websocket connecting":                                     false,
+		"Authed websocket connecting":                                       false,
+		"Authed websocket connected":                                        false,
+		"Unauthed websocket connected":                                      false,
+		"Both websockets connected":                                         false,
+		"Authed websocket logged out":                                       false,
+		"Unauthed websocket logged out ** THIS SHOULD BE IMPOSSIBLE **":     false,
+		"Authed websocket error":                                            false,
+		"Unauthed websocket error":                                          false,
+		"Authed websocket fatal error":                                      false,
+		"Unauthed websocket fatal error":                                    false,
+		"Authed websocket clean shutdown":                                   false,
+		"Unauthed websocket clean shutdown":                                 false,
+		"Sending connection status":                                         false,
+		"Context done, exiting websocket status loop":                       false,
+		"Status channel didn't accept status":                               false,
+		"ctx done, stopping request loop":                                   false,
+		"incomingRequestChan closed, stopping request loop":                 false,
+		"Failed to connect, waiting to retry...":                            false,
+		"ctx done, stopping connection loop":                                false,
+		"Signal server sent alerts when opening websocket":                  false,
+		"readLoop exited":                                                   false,
+		"writeLoop exited":                                                  false,
+		"Failed to send ping":                                               false,
+		"Ping timeout count exceeded, closing websocket":                    false,
+		"Error closing websocket after ping timeout":                        false,
+		"Recovered from ping error":                                         false,
+		"Sent keepalive":                                                    false,
+		"Finished preparing connection, waiting for loop context to finish": false,
+		"Read or write loop exited":                                         false,
+		"Finished websocket cleanup":                                        false,
+		"Too many errors, stopping connection loop":                         false,
+		"readLoop context canceled":                                         false,
+		"readLoop received StatusNormalClosure":                             false,
+	}
 )
 
 func newPrefixedLogger(prefix string) *logrus.Logger {
@@ -43,9 +105,13 @@ func newLoggers() (*logrus.Logger, *logrus.Logger) {
 	return rootLogger, rootAPILogger
 }
 
-// logrusWriter forwards zerolog output from signalmeow into signalclient's API logrus logger.
+// logrusWriter forwards zerolog output from signalmeow into signalclient's
+// logrus loggers: WebSocket lifecycle events route to wsEntry (signalclient)
+// while RPC/HTTP and protocol internals route to apiEntry (signalclient: API).
 type logrusWriter struct {
-	entry *logrus.Entry
+	wsEntry  *logrus.Entry
+	apiEntry *logrus.Entry
+	closing  *atomic.Bool
 }
 
 func logrusToZerologLevel(l logrus.Level) zerolog.Level {
@@ -69,53 +135,415 @@ func logrusToZerologLevel(l logrus.Level) zerolog.Level {
 	}
 }
 
+func zerologToLogrusLevel(level zerolog.Level) logrus.Level {
+	switch level {
+	case zerolog.TraceLevel:
+		return logrus.TraceLevel
+	case zerolog.DebugLevel:
+		return logrus.DebugLevel
+	case zerolog.InfoLevel:
+		return logrus.InfoLevel
+	case zerolog.WarnLevel:
+		return logrus.WarnLevel
+	case zerolog.ErrorLevel, zerolog.FatalLevel, zerolog.PanicLevel:
+		return logrus.ErrorLevel
+	default:
+		return logrus.DebugLevel
+	}
+}
+
+func entryEnabled(entry *logrus.Entry, level logrus.Level) bool {
+	return entry != nil && entry.Logger != nil && entry.Logger.IsLevelEnabled(level)
+}
+
 func (w logrusWriter) Write(p []byte) (int, error) {
-	if !w.entry.Logger.IsLevelEnabled(logrus.DebugLevel) {
-		return len(p), nil
-	}
-
-	msg := strings.TrimSpace(string(p))
-	if msg != "" {
-		w.entry.Debug(msg)
-	}
-
-	return len(p), nil
+	return w.WriteLevel(zerolog.DebugLevel, p)
 }
 
 func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
-	var target logrus.Level
+	origLen := len(p)
 
-	switch level {
-	case zerolog.TraceLevel:
-		target = logrus.TraceLevel
-	case zerolog.DebugLevel:
-		target = logrus.DebugLevel
-	case zerolog.InfoLevel:
-		target = logrus.InfoLevel
-	case zerolog.WarnLevel:
-		target = logrus.WarnLevel
-	case zerolog.ErrorLevel, zerolog.FatalLevel, zerolog.PanicLevel:
-		target = logrus.ErrorLevel
-	default:
-		target = logrus.DebugLevel
+	trimmed := bytes.TrimSpace(p)
+	if len(trimmed) == 0 {
+		return origLen, nil
 	}
 
-	if !w.entry.Logger.IsLevelEnabled(target) {
-		return len(p), nil
+	target := zerologToLogrusLevel(level)
+
+	// Fast exit when no destination logger can emit at target (events are only
+	// ever kept at target or downgraded to DebugLevel, never upgraded).
+	if !entryEnabled(w.wsEntry, target) && !entryEnabled(w.apiEntry, target) {
+		return origLen, nil
 	}
 
-	msg := strings.TrimSpace(string(p))
-	if msg == "" {
-		return len(p), nil
+	// Fast zero-allocation path when neither WS routing nor benign-disconnect
+	// downgrading can apply.
+	if w.wsEntry == nil && level != zerolog.ErrorLevel {
+		if !entryEnabled(w.apiEntry, target) {
+			return origLen, nil
+		}
+
+		if formatted := formatSignalmeowLog(trimmed); formatted != "" {
+			w.apiEntry.Log(target, formatted)
+		}
+
+		return origLen, nil
 	}
 
-	w.entry.Log(target, msg)
+	dest := w.apiEntry
+	if dest == nil {
+		dest = w.wsEntry
+	}
 
-	return len(p), nil
+	if wsLifecycle, wsDisconnected := classifyWSMessage(trimmed); wsLifecycle {
+		if w.wsEntry != nil {
+			dest = w.wsEntry
+		}
+
+		target = w.adjustWSLevel(level, target, wsDisconnected, trimmed)
+	}
+
+	if !entryEnabled(dest, target) {
+		return origLen, nil
+	}
+
+	if formatted := formatSignalmeowLog(trimmed); formatted != "" {
+		dest.Log(target, formatted)
+	}
+
+	return origLen, nil
+}
+
+func (w logrusWriter) adjustWSLevel(level zerolog.Level, target logrus.Level, wsDisconnected bool, p []byte) logrus.Level {
+	if level == zerolog.InfoLevel {
+		// Demote routine signalmeow WebSocket Info lifecycle chatter to Debug
+		// so default INFO logs stay quiet during login, reconnect, and logout.
+		return logrus.DebugLevel
+	}
+
+	if level == zerolog.ErrorLevel && wsDisconnected {
+		var errField struct {
+			Error string `json:"error"`
+		}
+
+		err := json.Unmarshal(p, &errField)
+		if err == nil && w.isBenignWSDisconnectError(errField.Error) {
+			return logrus.DebugLevel
+		}
+	}
+
+	return target
+}
+
+func (w logrusWriter) isBenignWSDisconnectError(errText string) bool {
+	if errText == "" {
+		return false
+	}
+
+	if errText == web.ErrForcedReconnect.Error() {
+		return true
+	}
+
+	if strings.Contains(errText, "received close frame: status = StatusGoingAway") ||
+		strings.Contains(errText, "received close frame: status = StatusServiceRestart") {
+		return true
+	}
+
+	if strings.Contains(errText, "received close frame: status = StatusNormalClosure") &&
+		!strings.Contains(errText, `reason = "Ping timeout"`) {
+		return true
+	}
+
+	if w.closing != nil && w.closing.Load() {
+		if strings.Contains(errText, "sent close frame:") ||
+			strings.Contains(errText, "use of closed network connection") ||
+			strings.Contains(errText, context.Canceled.Error()) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func classifyWSMessage(p []byte) (bool, bool) {
+	if len(p) < 2 || p[0] != '{' {
+		return false, false
+	}
+
+	if msgBytes, ok := lastJSONStringField(p, zerologMessageKeyPrefix); ok {
+		wsDisconnected, wsLifecycle := wsLifecycleMessages[string(msgBytes)]
+
+		return wsLifecycle, wsDisconnected
+	}
+
+	var meta struct {
+		Message string `json:"message"`
+	}
+
+	err := json.Unmarshal(p, &meta)
+	if err != nil {
+		return false, false
+	}
+
+	wsDisconnected, wsLifecycle := wsLifecycleMessages[meta.Message]
+
+	return wsLifecycle, wsDisconnected
+}
+
+// lastJSONStringField extracts an unescaped trailing JSON string field
+// (the standard position of zerolog's "message" key) without allocating.
+func lastJSONStringField(p, keyPrefix []byte) ([]byte, bool) {
+	if len(p) < len(keyPrefix)+3 || p[len(p)-1] != '}' || p[len(p)-2] != '"' {
+		return nil, false
+	}
+
+	idx := bytes.LastIndex(p, keyPrefix)
+	if idx < 1 || (p[idx-1] != ',' && p[idx-1] != '{') {
+		return nil, false
+	}
+
+	val := p[idx+len(keyPrefix) : len(p)-2]
+	if bytes.IndexByte(val, '"') >= 0 || bytes.IndexByte(val, '\\') >= 0 {
+		return nil, false
+	}
+
+	return val, true
+}
+
+func formatSignalmeowLog(p []byte) string {
+	if len(p) == 0 {
+		return ""
+	}
+
+	if p[0] != '{' {
+		return "[" + signalmeowPrefix + "] " + string(p)
+	}
+
+	var fields map[string]json.RawMessage
+
+	err := json.Unmarshal(p, &fields)
+	if err != nil {
+		return "[" + signalmeowPrefix + "] " + string(p)
+	}
+
+	msg := unquoteJSONString(fields["message"])
+	errText := jsonFieldText(fields["error"])
+	scope, omitKeys := selectSignalmeowScope(fields)
+
+	delete(fields, "level")
+	delete(fields, "time")
+	delete(fields, "message")
+	delete(fields, "error")
+
+	for _, k := range omitKeys {
+		delete(fields, k)
+	}
+
+	keys := collectSortedFieldKeys(fields)
+	if msg == "" && errText == "" && len(keys) == 0 {
+		return ""
+	}
+
+	var b strings.Builder
+
+	b.WriteByte('[')
+	b.WriteString(signalmeowPrefix)
+
+	if scope != "" {
+		b.WriteByte('/')
+		b.WriteString(scope)
+	}
+
+	b.WriteString("] ")
+
+	switch {
+	case msg != "" && errText != "":
+		b.WriteString(msg)
+		b.WriteString(": ")
+		b.WriteString(errText)
+	case msg != "":
+		b.WriteString(msg)
+	case errText != "":
+		b.WriteString(errText)
+	}
+
+	appendSortedLogFields(&b, fields, keys, msg != "" || errText != "")
+
+	return b.String()
+}
+
+func selectSignalmeowScope(fields map[string]json.RawMessage) (string, []string) {
+	if comp := unquoteJSONString(fields["component"]); comp != "" {
+		return comp, []string{"component"}
+	}
+
+	action := unquoteJSONString(fields[jsonFieldAction])
+	if action != "" && action != startReceiveLoopsScope {
+		return action, []string{jsonFieldAction}
+	}
+
+	if loop := unquoteJSONString(fields[jsonFieldLoop]); loop != "" {
+		if action == startReceiveLoopsScope {
+			return loop, []string{jsonFieldLoop, jsonFieldAction}
+		}
+
+		return loop, []string{jsonFieldLoop}
+	}
+
+	if handler := unquoteJSONString(fields[jsonFieldHandler]); handler != "" {
+		if action == startReceiveLoopsScope {
+			return handler, []string{jsonFieldHandler, jsonFieldAction}
+		}
+
+		return handler, []string{jsonFieldHandler}
+	}
+
+	if action != "" {
+		return action, []string{jsonFieldAction}
+	}
+
+	return "", nil
+}
+
+func unquoteJSONString(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '"' {
+		return ""
+	}
+
+	var s string
+
+	err := json.Unmarshal(trimmed, &s)
+	if err != nil {
+		return ""
+	}
+
+	return strings.TrimSpace(s)
+}
+
+func jsonFieldText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+
+	if trimmed[0] == '"' {
+		return unquoteJSONString(trimmed)
+	}
+
+	return string(trimmed)
+}
+
+func collectSortedFieldKeys(fields map[string]json.RawMessage) []string {
+	if len(fields) == 0 {
+		return nil
+	}
+
+	keys := make([]string, 0, len(fields))
+	for k, raw := range fields {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || bytes.Equal(trimmed, []byte(`""`)) {
+			continue
+		}
+
+		keys = append(keys, k)
+	}
+
+	slices.Sort(keys)
+
+	return keys
+}
+
+func appendSortedLogFields(b *strings.Builder, fields map[string]json.RawMessage, keys []string, hasBody bool) {
+	if len(keys) == 0 {
+		return
+	}
+
+	if hasBody {
+		b.WriteString(" (")
+	}
+
+	for i, k := range keys {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+
+		b.WriteString(k)
+		b.WriteByte('=')
+		writeFormattedJSONValue(b, fields[k])
+	}
+
+	if hasBody {
+		b.WriteByte(')')
+	}
+}
+
+func writeFormattedJSONValue(b *strings.Builder, raw json.RawMessage) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return
+	}
+
+	if trimmed[0] == '"' {
+		var s string
+
+		err := json.Unmarshal(trimmed, &s)
+		if err == nil {
+			if needsFieldQuotes(s) {
+				b.WriteString(strconv.Quote(s))
+			} else {
+				b.WriteString(s)
+			}
+
+			return
+		}
+	}
+
+	b.Write(trimmed)
+}
+
+func needsFieldQuotes(s string) bool {
+	if s == "" {
+		return true
+	}
+
+	for i := range len(s) {
+		c := s[i]
+		if c <= ' ' || c == '"' || c == '=' || c == '(' || c == ')' || c == 0x7f {
+			return true
+		}
+	}
+
+	return false
+}
+
+func effectiveSessionZerologLevel(wsEntry, apiEntry *logrus.Entry) zerolog.Level {
+	lvl := zerolog.ErrorLevel
+	hasLevel := false
+
+	if apiEntry != nil && apiEntry.Logger != nil {
+		lvl = logrusToZerologLevel(apiEntry.Logger.GetLevel())
+		hasLevel = true
+	}
+
+	if wsEntry != nil && wsEntry.Logger != nil {
+		wsLvl := logrusToZerologLevel(wsEntry.Logger.GetLevel())
+		if wsLvl == zerolog.InfoLevel {
+			// Routine signalmeow WS Info chatter is demoted to Debug, so at
+			// default InfoLevel wsEntry only emits Warn and above.
+			wsLvl = zerolog.WarnLevel
+		}
+
+		if !hasLevel || wsLvl < lvl {
+			lvl = wsLvl
+		}
+	}
+
+	return lvl
 }
 
 func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
-	var w io.Writer = logrusWriter{entry: apiEntry}
+	var w io.Writer = logrusWriter{apiEntry: apiEntry}
 
 	lvl := zerolog.ErrorLevel
 	if apiEntry != nil && apiEntry.Logger != nil {
@@ -123,6 +551,16 @@ func newZerologger(apiEntry *logrus.Entry) zerolog.Logger {
 	}
 
 	return zerolog.New(w).Level(lvl)
+}
+
+func newSessionZerologger(wsEntry, apiEntry *logrus.Entry, closing *atomic.Bool) zerolog.Logger {
+	var w io.Writer = logrusWriter{
+		wsEntry:  wsEntry,
+		apiEntry: apiEntry,
+		closing:  closing,
+	}
+
+	return zerolog.New(w).Level(effectiveSessionZerologLevel(wsEntry, apiEntry))
 }
 
 func (c *Client) withLogCtx(ctx context.Context) context.Context {
