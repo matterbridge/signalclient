@@ -120,6 +120,7 @@ type Client struct {
 	watchdogResetWall    atomic.Int64
 	watchdogResetSeq     atomic.Uint64
 	watchdogClock        func() time.Time
+	redactLogs           atomic.Int32
 	apiStats             apiStatsCounters
 
 	sm        *signalmeow.Client
@@ -276,7 +277,7 @@ func (c *Client) Login(ctx context.Context) error {
 	}
 
 	loginCtx, cancel := context.WithCancel(ctx)
-	zlog := newSessionZerologger(c.logger, c.apiLogger, &c.closing)
+	zlog := newSessionZerologger(c.logger, c.apiLogger, &c.closing, &c.redactLogs)
 	loginCtx = zlog.WithContext(loginCtx)
 	sm := signalmeow.NewClient(device, zlog, c.handleSignalEvent)
 

@@ -460,23 +460,36 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 }
 
 func (c *Client) formatFailedRecipients(failures []signalmeow.FailedSendResult) string {
+	level := c.redactLevel()
+
 	parts := make([]string, 0, len(failures))
 	for _, f := range failures {
 		id := f.Recipient.String()
 		label := id
 
-		if c.Users != nil {
+		if level < redactLevelUsers && c.Users != nil {
 			if u := c.GetUser(f.Recipient.UUID.String()); u != nil {
-				if name := userDisplayLabel(u); name != "" {
+				if name := userDisplayLabelForLog(level, u); name != "" {
 					label = fmt.Sprintf("%s (%s)", name, id)
 				}
 			}
 		}
 
-		parts = append(parts, fmt.Sprintf("%s: %v", label, f.Error))
+		parts = append(parts, fmt.Sprintf("%s: %v", label, redactErrValue(level, f.Error)))
 	}
 
 	return strings.Join(parts, "; ")
+}
+
+func userDisplayLabelForLog(level int32, u *User) string {
+	if level >= redactLevelContent {
+		// Redact hard PII (real contact/profile names and E.164 phone numbers)
+		// at "content" level while still retaining non-PII Signal username
+		// until "users" level.
+		return u.Username
+	}
+
+	return userDisplayLabel(u)
 }
 
 func userDisplayLabel(u *User) string {
