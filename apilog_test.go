@@ -63,6 +63,9 @@ func TestSessionZerologBenignWSDisconnectDowngrade(t *testing.T) {
 	logoutSentClose := errors.New("error in readLoop: sent close frame: use of closed network connection")
 	logoutClosedConn := errors.New("error in readLoop: read tcp: use of closed network connection")
 	logoutCanceled := fmt.Errorf("error in readLoop: %w", context.Canceled)
+	pingCanceled := fmt.Errorf("failed to ping: failed to wait for pong: %w", context.Canceled)
+	pingLogoutSentClose := errors.New("failed to ping: sent close frame: use of closed network connection")
+	pingLogoutClosedConn := errors.New("failed to ping: use of closed network connection")
 
 	cases := []struct {
 		name    string
@@ -81,6 +84,9 @@ func TestSessionZerologBenignWSDisconnectDowngrade(t *testing.T) {
 		{name: "logout sent close frame", msg: authedWSDisconnected, err: logoutSentClose, closing: true},
 		{name: "logout closed network conn", msg: unauthedWSDisconnected, err: logoutClosedConn, closing: true},
 		{name: "logout context canceled", msg: authedWSDisconnected, err: logoutCanceled, closing: true},
+		{name: "in-flight ping canceled by ForceReconnect", msg: wsPingFailedMsg, err: pingCanceled},
+		{name: "in-flight ping sent close during logout", msg: wsPingFailedMsg, err: pingLogoutSentClose, closing: true},
+		{name: "in-flight ping closed conn during logout", msg: wsPingFailedMsg, err: pingLogoutClosedConn, closing: true},
 	}
 
 	for _, tc := range cases {
@@ -136,6 +142,10 @@ func TestSessionZerologGenuineErrorsRemainErrorLevel(t *testing.T) {
 		"error in readLoop: received close frame: %w",
 		websocket.CloseError{Code: websocket.StatusPolicyViolation, Reason: "banned"},
 	)
+	policySpoofedGoingAway := fmt.Errorf(
+		"error in readLoop: received close frame: %w",
+		websocket.CloseError{Code: websocket.StatusPolicyViolation, Reason: "received close frame: status = StatusGoingAway"},
+	)
 	internalErrClose := fmt.Errorf(
 		"error in readLoop: received close frame: %w",
 		websocket.CloseError{Code: websocket.StatusInternalError, Reason: "server boom"},
@@ -155,6 +165,7 @@ func TestSessionZerologGenuineErrorsRemainErrorLevel(t *testing.T) {
 		{name: "ws dial timeout", msg: authedWSDisconnected, err: errors.New("transient error opening websocket: i/o timeout"), wantBase: true},
 		{name: "ws http 503", msg: unauthedWSDisconnected, err: errors.New("error opening websocket: 503 Service Unavailable"), wantBase: true},
 		{name: "ws policy violation", msg: authedWSDisconnected, err: policyViolation, wantBase: true},
+		{name: "ws policy violation with spoofed going away reason", msg: authedWSDisconnected, err: policySpoofedGoingAway, wantBase: true},
 		{name: "ws internal error", msg: authedWSDisconnected, err: internalErrClose, wantBase: true},
 		{name: "ws abnormal closure", msg: authedWSDisconnected, err: abnormalClosure, wantBase: true},
 		{name: "ws ping timeout close", msg: authedWSDisconnected, err: pingTimeoutNormalClose, wantBase: true},
@@ -163,7 +174,10 @@ func TestSessionZerologGenuineErrorsRemainErrorLevel(t *testing.T) {
 		{name: "ws logged out", msg: "Authed websocket logged out", err: errors.New("401 Unauthorized opening websocket, we are logged out"), wantBase: true},
 		{name: "ws error event", msg: "Authed websocket error", err: errors.New("unexpected status opening websocket: 400 Bad Request"), wantBase: true},
 		{name: "ws fatal error", msg: "Authed websocket fatal error", err: errors.New("too many websocket errors (501)"), wantBase: true},
-		{name: "ws ping failure", msg: "Failed to send ping", err: context.DeadlineExceeded, wantBase: true},
+		{name: "ws ping deadline exceeded", msg: wsPingFailedMsg, err: fmt.Errorf("failed to ping: failed to wait for pong: %w", context.DeadlineExceeded), wantBase: true},
+		{name: "ws ping closed conn when not closing", msg: wsPingFailedMsg, err: errors.New("failed to ping: use of closed network connection"), wantBase: true},
+		{name: "ws ping broken pipe", msg: wsPingFailedMsg, err: errors.New("failed to ping: write tcp: broken pipe"), wantBase: true},
+		{name: "ws ping empty error", msg: wsPingFailedMsg, err: nil, wantBase: true},
 		{name: "non-ws decryption error", msg: "Error handling decrypted result", err: errors.New("bad mac"), wantBase: false},
 		{name: "non-ws spoofed going away error", msg: "Error handling decrypted result", err: errors.New("Authed websocket disconnected received close frame: status = StatusGoingAway"), wantBase: false},
 		{name: "non-ws capabilities rpc error", msg: "Failed to register capabilities", err: errors.New("status: 500"), wantBase: false},
@@ -301,6 +315,38 @@ func TestSessionZerologWSLifecycleRoutingAndDemotion(t *testing.T) {
 	})
 }
 
+func TestSessionZerologWSTraceRouting(t *testing.T) {
+	t.Parallel()
+
+	c, baseBuf, apiBuf := newCapturedClientLoggers(t)
+	c.SetLogLevel("trace")
+
+	zlog := newSessionZerologger(c.logger, c.apiLogger, &c.closing).
+		With().Str(jsonFieldAction, startReceiveLoopsScope).Logger()
+
+	connLog := zlog.With().Str(jsonFieldLoop, "signal_websocket_connect_loop").Logger()
+	connLog.Trace().Msg("Sent keepalive")
+
+	readLog := zlog.With().Str(jsonFieldLoop, "signal_websocket_read_loop").Logger()
+	readLog.Trace().Uint64("request_id", 3).Msg("Received WS request")
+
+	httpLog := zlog.With().Str(jsonFieldAction, "send HTTP request").Logger()
+	httpLog.Trace().Msg("Sending HTTP request")
+
+	baseOut := baseBuf.String()
+	if !strings.Contains(baseOut, "TRAC") || !strings.Contains(baseOut, "[signalmeow/signal_websocket_connect_loop] Sent keepalive") {
+		t.Fatalf("expected WS trace keepalive on base logger, got %q", baseOut)
+	}
+
+	if strings.Contains(baseOut, "Received WS request") || strings.Contains(baseOut, "Sending HTTP request") {
+		t.Fatalf("non-WS trace logs leaked onto base logger: %q", baseOut)
+	}
+
+	if apiBuf.Len() != 0 {
+		t.Fatalf("expected non-WS trace logs dropped when API level is ERROR, got %q", apiBuf.String())
+	}
+}
+
 func TestFormatSignalmeowLog(t *testing.T) {
 	t.Parallel()
 
@@ -353,6 +399,11 @@ func TestFormatSignalmeowLog(t *testing.T) {
 			name: "non-json plain text fallback",
 			in:   `plain text message`,
 			want: `[signalmeow] plain text message`,
+		},
+		{
+			name: "duplicate action keys pick inner scope",
+			in:   `{"level":"debug","action":"start receive loops","action":"send HTTP request","method":"GET","status_code":200,"message":"Received HTTP response"}`,
+			want: `[signalmeow/send HTTP request] Received HTTP response (method=GET status_code=200)`,
 		},
 		{
 			name: "malformed json fallback",
@@ -427,6 +478,130 @@ func TestLogrusWriterEdgeCasesAndKeyOrder(t *testing.T) {
 	n, err = w.WriteLevel(zerolog.ErrorLevel, ws)
 	if err != nil || n != len(ws) {
 		t.Fatalf("whitespace write returned (%d, %v), want (%d, nil)", n, err, len(ws))
+	}
+}
+
+func TestLogrusWriterFallbacksAndFatalLevels(t *testing.T) {
+	t.Parallel()
+
+	// apiEntry == nil falls back to wsEntry for non-WS messages.
+	c, baseBuf, _ := newCapturedClientLoggers(t)
+	wsOnly := logrusWriter{wsEntry: c.logger}
+	nonWS := []byte(`{"level":"error","error":"boom","message":"Error handling decrypted result"}` + "\n")
+
+	n, err := wsOnly.WriteLevel(zerolog.ErrorLevel, nonWS)
+	if err != nil || n != len(nonWS) {
+		t.Fatalf("wsOnly WriteLevel returned (%d, %v), want (%d, nil)", n, err, len(nonWS))
+	}
+
+	if !strings.Contains(baseBuf.String(), "[signalmeow] Error handling decrypted result: boom") {
+		t.Fatalf("expected apiEntry==nil fallback onto wsEntry, got %q", baseBuf.String())
+	}
+
+	// FatalLevel and PanicLevel map safely to logrus.ErrorLevel without exiting/panicking
+	// and are never downgraded even for benign disconnect messages.
+	for _, lvl := range []zerolog.Level{zerolog.FatalLevel, zerolog.PanicLevel} {
+		c2, baseBuf2, _ := newCapturedClientLoggers(t)
+		w2 := logrusWriter{wsEntry: c2.logger, apiEntry: c2.apiLogger}
+		benignPayload := []byte(`{"level":"fatal","error":"forced reconnect","message":"Authed websocket disconnected"}` + "\n")
+
+		n, err = w2.WriteLevel(lvl, benignPayload)
+		if err != nil || n != len(benignPayload) {
+			t.Fatalf("level %v WriteLevel returned (%d, %v), want (%d, nil)", lvl, n, err, len(benignPayload))
+		}
+
+		if !strings.Contains(baseBuf2.String(), "ERROR") || !strings.Contains(baseBuf2.String(), authedWSDisconnected) {
+			t.Fatalf("expected level %v logged at ERROR without downgrade, got %q", lvl, baseBuf2.String())
+		}
+	}
+}
+
+func TestEffectiveSessionZerologLevelMatrix(t *testing.T) {
+	t.Parallel()
+
+	makeEntry := func(lvl logrus.Level) *logrus.Entry {
+		l := logrus.New()
+		l.SetLevel(lvl)
+
+		return logrus.NewEntry(l)
+	}
+
+	cases := []struct {
+		name     string
+		wsEntry  *logrus.Entry
+		apiEntry *logrus.Entry
+		want     zerolog.Level
+	}{
+		{name: "both nil defaults to error", want: zerolog.ErrorLevel},
+		{name: "default info ws and error api gives warn", wsEntry: makeEntry(logrus.InfoLevel), apiEntry: makeEntry(logrus.ErrorLevel), want: zerolog.WarnLevel},
+		{name: "debug ws and error api gives debug", wsEntry: makeEntry(logrus.DebugLevel), apiEntry: makeEntry(logrus.ErrorLevel), want: zerolog.DebugLevel},
+		{name: "trace ws and error api gives trace", wsEntry: makeEntry(logrus.TraceLevel), apiEntry: makeEntry(logrus.ErrorLevel), want: zerolog.TraceLevel},
+		{name: "warn ws and error api gives warn", wsEntry: makeEntry(logrus.WarnLevel), apiEntry: makeEntry(logrus.ErrorLevel), want: zerolog.WarnLevel},
+		{name: "error ws and error api gives error", wsEntry: makeEntry(logrus.ErrorLevel), apiEntry: makeEntry(logrus.ErrorLevel), want: zerolog.ErrorLevel},
+		{name: "info ws and info api gives info", wsEntry: makeEntry(logrus.InfoLevel), apiEntry: makeEntry(logrus.InfoLevel), want: zerolog.InfoLevel},
+		{name: "info ws and debug api gives debug", wsEntry: makeEntry(logrus.InfoLevel), apiEntry: makeEntry(logrus.DebugLevel), want: zerolog.DebugLevel},
+		{name: "info ws and trace api gives trace", wsEntry: makeEntry(logrus.InfoLevel), apiEntry: makeEntry(logrus.TraceLevel), want: zerolog.TraceLevel},
+		{name: "nil ws uses api level", apiEntry: makeEntry(logrus.WarnLevel), want: zerolog.WarnLevel},
+		{name: "nil api uses ws level with info demoted to warn", wsEntry: makeEntry(logrus.InfoLevel), want: zerolog.WarnLevel},
+		{name: "nil api with debug ws gives debug", wsEntry: makeEntry(logrus.DebugLevel), want: zerolog.DebugLevel},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := effectiveSessionZerologLevel(tc.wsEntry, tc.apiEntry)
+			if got != tc.want {
+				t.Fatalf("effectiveSessionZerologLevel() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClassifyWSMessageAdversarialJSON(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		in   string
+		want wsLifecycleKind
+	}{
+		{
+			name: "nested object with message key is not top-level WS lifecycle",
+			in:   `{"level":"debug","outer":{"message":"Authed websocket connected"}}`,
+			want: wsLifecycleNone,
+		},
+		{
+			name: "escaped message key inside string value is not matched",
+			in:   `{"level":"debug","data":"prefix,\"message\":\"Authed websocket connected\""}`,
+			want: wsLifecycleNone,
+		},
+		{
+			name: "trailing escaped backslash falls back to json.Unmarshal",
+			in:   `{"level":"debug","message":"Authed websocket connected\\"}`,
+			want: wsLifecycleNone,
+		},
+		{
+			name: "unicode-escaped valid WS message falls back to json.Unmarshal",
+			in:   `{"level":"error","message":"Authed websocket\u0020disconnected"}`,
+			want: wsLifecycleDisconnect,
+		},
+		{
+			name: "non-trailing ping failed message classifies via fallback",
+			in:   `{"message":"Failed to send ping","error":"context canceled","level":"error"}`,
+			want: wsLifecyclePingFailed,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := classifyWSMessage([]byte(tc.in))
+			if got != tc.want {
+				t.Fatalf("classifyWSMessage(%s) = %v, want %v", tc.in, got, tc.want)
+			}
+		})
 	}
 }
 

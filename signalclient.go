@@ -178,7 +178,7 @@ func New(cred Credentials) *Client {
 // SetLogLevel sets the log level for signalclient internal logging and
 // signalmeow WebSocket lifecycle logs. Lowering verbosity and benign
 // WebSocket disconnect downgrades take effect immediately; raising verbosity
-// for already-running signalmeow receive loops takes effect on reconnect.
+// for already-running signalmeow receive loops takes effect on the next Login.
 func (c *Client) SetLogLevel(level string) {
 	l, err := logrus.ParseLevel(level)
 	if err != nil {
@@ -190,7 +190,7 @@ func (c *Client) SetLogLevel(level string) {
 
 // SetLogAPICalls sets the log level for signalmeow RPC/HTTP and Signal API
 // call logging. Per-call API logs update immediately; already-running
-// signalmeow receive loops pick up verbosity increases on reconnect.
+// signalmeow receive loops pick up verbosity increases on the next Login.
 func (c *Client) SetLogAPICalls(level string) {
 	l, err := logrus.ParseLevel(level)
 	if err != nil {

@@ -30,56 +30,65 @@ const (
 	startReceiveLoopsScope = "start receive loops"
 	authedWSDisconnected   = "Authed websocket disconnected"
 	unauthedWSDisconnected = "Unauthed websocket disconnected"
+	wsPingFailedMsg        = "Failed to send ping"
 
 	jsonFieldAction  = "action"
 	jsonFieldLoop    = "loop"
 	jsonFieldHandler = "handler"
 )
 
+type wsLifecycleKind uint8
+
+const (
+	wsLifecycleNone wsLifecycleKind = iota
+	wsLifecycleOther
+	wsLifecycleDisconnect
+	wsLifecyclePingFailed
+)
+
 var (
 	zerologMessageKeyPrefix = []byte(`"message":"`)
 
 	// wsLifecycleMessages enumerates signalmeow WebSocket lifecycle messages
-	// routed to signalclient's base logger instead of the API logger. Values are
-	// true for disconnect messages eligible for benign-close severity downgrading.
-	wsLifecycleMessages = map[string]bool{
-		authedWSDisconnected:   true,
-		unauthedWSDisconnected: true,
+	// routed to signalclient's base logger instead of the API logger.
+	wsLifecycleMessages = map[string]wsLifecycleKind{
+		authedWSDisconnected:   wsLifecycleDisconnect,
+		unauthedWSDisconnected: wsLifecycleDisconnect,
+		wsPingFailedMsg:        wsLifecyclePingFailed,
 
-		"Unauthed websocket connecting":                                     false,
-		"Authed websocket connecting":                                       false,
-		"Authed websocket connected":                                        false,
-		"Unauthed websocket connected":                                      false,
-		"Both websockets connected":                                         false,
-		"Authed websocket logged out":                                       false,
-		"Unauthed websocket logged out ** THIS SHOULD BE IMPOSSIBLE **":     false,
-		"Authed websocket error":                                            false,
-		"Unauthed websocket error":                                          false,
-		"Authed websocket fatal error":                                      false,
-		"Unauthed websocket fatal error":                                    false,
-		"Authed websocket clean shutdown":                                   false,
-		"Unauthed websocket clean shutdown":                                 false,
-		"Sending connection status":                                         false,
-		"Context done, exiting websocket status loop":                       false,
-		"Status channel didn't accept status":                               false,
-		"ctx done, stopping request loop":                                   false,
-		"incomingRequestChan closed, stopping request loop":                 false,
-		"Failed to connect, waiting to retry...":                            false,
-		"ctx done, stopping connection loop":                                false,
-		"Signal server sent alerts when opening websocket":                  false,
-		"readLoop exited":                                                   false,
-		"writeLoop exited":                                                  false,
-		"Failed to send ping":                                               false,
-		"Ping timeout count exceeded, closing websocket":                    false,
-		"Error closing websocket after ping timeout":                        false,
-		"Recovered from ping error":                                         false,
-		"Sent keepalive":                                                    false,
-		"Finished preparing connection, waiting for loop context to finish": false,
-		"Read or write loop exited":                                         false,
-		"Finished websocket cleanup":                                        false,
-		"Too many errors, stopping connection loop":                         false,
-		"readLoop context canceled":                                         false,
-		"readLoop received StatusNormalClosure":                             false,
+		"Unauthed websocket connecting":                                     wsLifecycleOther,
+		"Authed websocket connecting":                                       wsLifecycleOther,
+		"Authed websocket connected":                                        wsLifecycleOther,
+		"Unauthed websocket connected":                                      wsLifecycleOther,
+		"Both websockets connected":                                         wsLifecycleOther,
+		"Authed websocket logged out":                                       wsLifecycleOther,
+		"Unauthed websocket logged out ** THIS SHOULD BE IMPOSSIBLE **":     wsLifecycleOther,
+		"Authed websocket error":                                            wsLifecycleOther,
+		"Unauthed websocket error":                                          wsLifecycleOther,
+		"Authed websocket fatal error":                                      wsLifecycleOther,
+		"Unauthed websocket fatal error":                                    wsLifecycleOther,
+		"Authed websocket clean shutdown":                                   wsLifecycleOther,
+		"Unauthed websocket clean shutdown":                                 wsLifecycleOther,
+		"Sending connection status":                                         wsLifecycleOther,
+		"Context done, exiting websocket status loop":                       wsLifecycleOther,
+		"Status channel didn't accept status":                               wsLifecycleOther,
+		"ctx done, stopping request loop":                                   wsLifecycleOther,
+		"incomingRequestChan closed, stopping request loop":                 wsLifecycleOther,
+		"Failed to connect, waiting to retry...":                            wsLifecycleOther,
+		"ctx done, stopping connection loop":                                wsLifecycleOther,
+		"Signal server sent alerts when opening websocket":                  wsLifecycleOther,
+		"readLoop exited":                                                   wsLifecycleOther,
+		"writeLoop exited":                                                  wsLifecycleOther,
+		"Ping timeout count exceeded, closing websocket":                    wsLifecycleOther,
+		"Error closing websocket after ping timeout":                        wsLifecycleOther,
+		"Recovered from ping error":                                         wsLifecycleOther,
+		"Sent keepalive":                                                    wsLifecycleOther,
+		"Finished preparing connection, waiting for loop context to finish": wsLifecycleOther,
+		"Read or write loop exited":                                         wsLifecycleOther,
+		"Finished websocket cleanup":                                        wsLifecycleOther,
+		"Too many errors, stopping connection loop":                         wsLifecycleOther,
+		"readLoop context canceled":                                         wsLifecycleOther,
+		"readLoop received StatusNormalClosure":                             wsLifecycleOther,
 	}
 )
 
@@ -177,12 +186,8 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 	}
 
 	// Fast zero-allocation path when neither WS routing nor benign-disconnect
-	// downgrading can apply.
+	// downgrading can apply (entryEnabled(w.apiEntry, target) is already true).
 	if w.wsEntry == nil && level != zerolog.ErrorLevel {
-		if !entryEnabled(w.apiEntry, target) {
-			return origLen, nil
-		}
-
 		if formatted := formatSignalmeowLog(trimmed); formatted != "" {
 			w.apiEntry.Log(target, formatted)
 		}
@@ -195,12 +200,12 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 		dest = w.wsEntry
 	}
 
-	if wsLifecycle, wsDisconnected := classifyWSMessage(trimmed); wsLifecycle {
+	if kind := classifyWSMessage(trimmed); kind != wsLifecycleNone {
 		if w.wsEntry != nil {
 			dest = w.wsEntry
 		}
 
-		target = w.adjustWSLevel(level, target, wsDisconnected, trimmed)
+		target = w.adjustWSLevel(level, target, kind, trimmed)
 	}
 
 	if !entryEnabled(dest, target) {
@@ -214,22 +219,32 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 	return origLen, nil
 }
 
-func (w logrusWriter) adjustWSLevel(level zerolog.Level, target logrus.Level, wsDisconnected bool, p []byte) logrus.Level {
+func (w logrusWriter) adjustWSLevel(level zerolog.Level, target logrus.Level, kind wsLifecycleKind, p []byte) logrus.Level {
 	if level == zerolog.InfoLevel {
 		// Demote routine signalmeow WebSocket Info lifecycle chatter to Debug
 		// so default INFO logs stay quiet during login, reconnect, and logout.
 		return logrus.DebugLevel
 	}
 
-	if level == zerolog.ErrorLevel && wsDisconnected {
-		var errField struct {
-			Error string `json:"error"`
-		}
+	if level != zerolog.ErrorLevel || (kind != wsLifecycleDisconnect && kind != wsLifecyclePingFailed) {
+		return target
+	}
 
-		err := json.Unmarshal(p, &errField)
-		if err == nil && w.isBenignWSDisconnectError(errField.Error) {
-			return logrus.DebugLevel
-		}
+	var errField struct {
+		Error string `json:"error"`
+	}
+
+	err := json.Unmarshal(p, &errField)
+	if err != nil {
+		return target
+	}
+
+	if kind == wsLifecycleDisconnect && w.isBenignWSDisconnectError(errField.Error) {
+		return logrus.DebugLevel
+	}
+
+	if kind == wsLifecyclePingFailed && w.isBenignWSPingError(errField.Error) {
+		return logrus.DebugLevel
 	}
 
 	return target
@@ -244,12 +259,12 @@ func (w logrusWriter) isBenignWSDisconnectError(errText string) bool {
 		return true
 	}
 
-	if strings.Contains(errText, "received close frame: status = StatusGoingAway") ||
-		strings.Contains(errText, "received close frame: status = StatusServiceRestart") {
+	if strings.Contains(errText, "received close frame: status = StatusGoingAway and reason = ") ||
+		strings.Contains(errText, "received close frame: status = StatusServiceRestart and reason = ") {
 		return true
 	}
 
-	if strings.Contains(errText, "received close frame: status = StatusNormalClosure") &&
+	if strings.Contains(errText, "received close frame: status = StatusNormalClosure and reason = ") &&
 		!strings.Contains(errText, `reason = "Ping timeout"`) {
 		return true
 	}
@@ -265,15 +280,26 @@ func (w logrusWriter) isBenignWSDisconnectError(errText string) bool {
 	return false
 }
 
-func classifyWSMessage(p []byte) (bool, bool) {
+func (w logrusWriter) isBenignWSPingError(errText string) bool {
+	if strings.Contains(errText, context.Canceled.Error()) {
+		return true
+	}
+
+	if w.closing != nil && w.closing.Load() {
+		return strings.Contains(errText, "sent close frame:") ||
+			strings.Contains(errText, "use of closed network connection")
+	}
+
+	return false
+}
+
+func classifyWSMessage(p []byte) wsLifecycleKind {
 	if len(p) < 2 || p[0] != '{' {
-		return false, false
+		return wsLifecycleNone
 	}
 
 	if msgBytes, ok := lastJSONStringField(p, zerologMessageKeyPrefix); ok {
-		wsDisconnected, wsLifecycle := wsLifecycleMessages[string(msgBytes)]
-
-		return wsLifecycle, wsDisconnected
+		return wsLifecycleMessages[string(msgBytes)]
 	}
 
 	var meta struct {
@@ -282,12 +308,10 @@ func classifyWSMessage(p []byte) (bool, bool) {
 
 	err := json.Unmarshal(p, &meta)
 	if err != nil {
-		return false, false
+		return wsLifecycleNone
 	}
 
-	wsDisconnected, wsLifecycle := wsLifecycleMessages[meta.Message]
-
-	return wsLifecycle, wsDisconnected
+	return wsLifecycleMessages[meta.Message]
 }
 
 // lastJSONStringField extracts an unescaped trailing JSON string field
