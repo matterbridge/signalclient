@@ -310,7 +310,7 @@ func (c *Client) downloadSignalPointerTracked(
 		if tooLarge {
 			c.recordAPICall(time.Since(start), nil)
 
-			if c.apiLogger != nil {
+			if entryEnabled(c.apiLogger, logrus.DebugLevel) {
 				c.apiLogger.Debugf("DownloadAttachment #0 aborted (%s): %v", time.Since(start).Round(time.Millisecond), c.redactErr(err))
 			}
 		} else {

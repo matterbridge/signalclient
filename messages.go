@@ -443,16 +443,19 @@ func (c *Client) sendGroupContent(ctx context.Context, groupID string, ts uint64
 		}
 
 		if res != nil && len(res.FailedToSendTo) > 0 {
-			failed := c.formatFailedRecipients(res.FailedToSendTo)
 			if len(res.SuccessfullySentTo) == 0 {
-				c.logger.Debugf("SendGroupMessage(%s) failed for all %d recipients: %s",
-					groupID, len(res.FailedToSendTo), failed)
+				if c.debugEnabled() {
+					c.logger.Debugf("SendGroupMessage(%s) failed for all %d recipients: %s",
+						groupID, len(res.FailedToSendTo), c.formatFailedRecipients(res.FailedToSendTo))
+				}
 
 				return res.FailureError()
 			}
 
-			c.logger.Debugf("SendGroupMessage(%s) partially failed (%d/%d recipients): %s",
-				groupID, len(res.FailedToSendTo), len(res.SuccessfullySentTo)+len(res.FailedToSendTo), failed)
+			if c.debugEnabled() {
+				c.logger.Debugf("SendGroupMessage(%s) partially failed (%d/%d recipients): %s",
+					groupID, len(res.FailedToSendTo), len(res.SuccessfullySentTo)+len(res.FailedToSendTo), c.formatFailedRecipients(res.FailedToSendTo))
+			}
 		}
 
 		return nil
@@ -467,7 +470,10 @@ func (c *Client) formatFailedRecipients(failures []signalmeow.FailedSendResult) 
 		id := f.Recipient.String()
 		label := id
 
-		if level < redactLevelUsers && c.Users != nil {
+		// ContactName, ProfileName, PhoneNumber, and Username (populated from
+		// private contact Nickname in contacts.go) all carry contact PII, so
+		// omit display-name resolution once content redaction is active.
+		if level < redactLevelContent && c.Users != nil {
 			if u := c.GetUser(f.Recipient.UUID.String()); u != nil {
 				if name := userDisplayLabelForLog(level, u); name != "" {
 					label = fmt.Sprintf("%s (%s)", name, id)
@@ -483,10 +489,7 @@ func (c *Client) formatFailedRecipients(failures []signalmeow.FailedSendResult) 
 
 func userDisplayLabelForLog(level int32, u *User) string {
 	if level >= redactLevelContent {
-		// Redact hard PII (real contact/profile names and E.164 phone numbers)
-		// at "content" level while still retaining non-PII Signal username
-		// until "users" level.
-		return u.Username
+		return ""
 	}
 
 	return userDisplayLabel(u)

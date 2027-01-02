@@ -453,7 +453,7 @@ func (c *Client) fetchGroupAndEmit(convID, senderACI string) {
 
 		if isGroupForbiddenOrNotFound(fetchErr) {
 			c.handleGroupRemoved(convID, senderACI)
-		} else {
+		} else if c.debugEnabled() {
 			c.logger.Debugf("FetchGroup(%s) on group event failed: %v", convID, c.redactErr(fetchErr))
 		}
 

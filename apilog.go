@@ -222,7 +222,13 @@ func (w logrusWriter) WriteLevel(level zerolog.Level, p []byte) (int, error) {
 
 func (w logrusWriter) formatLine(trimmed []byte) string {
 	if redactLevelFromAtomic(w.redactLogs) >= redactLevelAll {
-		return "[" + signalmeowPrefix + "] " + redactPayloadBytes(len(trimmed))
+		var buf [48]byte
+
+		b := append(buf[:0], "["+signalmeowPrefix+"] [redacted, "...)
+		b = strconv.AppendInt(b, int64(len(trimmed)), 10)
+		b = append(b, "B]"...)
+
+		return string(b)
 	}
 
 	return formatSignalmeowLog(trimmed)
@@ -635,21 +641,25 @@ func (c *Client) logAPICallOnly(op string, attempt int, start time.Time, err err
 		return
 	}
 
-	dur := time.Since(start).Round(time.Millisecond)
-
 	if err != nil {
 		if op == "RetrieveGroupByID" && strings.Contains(err.Error(), "status: 403") {
-			c.apiLogger.Debugf("%s #%d forbidden (%s): %v", op, attempt, dur, c.redactErr(err))
+			if entryEnabled(c.apiLogger, logrus.DebugLevel) {
+				c.apiLogger.Debugf("%s #%d forbidden (%s): %v", op, attempt, time.Since(start).Round(time.Millisecond), c.redactErr(err))
+			}
 
 			return
 		}
 
-		c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, dur, c.redactErr(err))
+		if entryEnabled(c.apiLogger, logrus.ErrorLevel) {
+			c.apiLogger.Errorf("%s #%d failed (%s): %v", op, attempt, time.Since(start).Round(time.Millisecond), c.redactErr(err))
+		}
 
 		return
 	}
 
-	c.apiLogger.Warnf("%s #%d (%s)", op, attempt, dur)
+	if entryEnabled(c.apiLogger, logrus.WarnLevel) {
+		c.apiLogger.Warnf("%s #%d (%s)", op, attempt, time.Since(start).Round(time.Millisecond))
+	}
 }
 
 // retryAPICall executes fn with bounded exponential backoff on Signal HTTP 429
@@ -683,7 +693,7 @@ func (c *Client) retryAPICall(ctx context.Context, op string, fn func() error) e
 			break
 		}
 
-		if c.apiLogger != nil {
+		if entryEnabled(c.apiLogger, logrus.WarnLevel) {
 			c.apiLogger.Warnf("%s #%d retryable error, retrying in %s: %v", op, attempt, wait.Round(time.Millisecond), c.redactErr(err))
 		}
 

@@ -5,14 +5,18 @@ package signalclient
 import (
 	"bytes"
 	"errors"
+	"io"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"go.mau.fi/mautrix-signal/pkg/libsignalgo"
 	"go.mau.fi/mautrix-signal/pkg/signalmeow"
+	"go.mau.fi/mautrix-signal/pkg/signalmeow/types"
 
 	"github.com/google/uuid"
+	"github.com/rs/zerolog"
 	"github.com/sirupsen/logrus"
 )
 
@@ -88,13 +92,20 @@ func TestSignalmeowWriterRedactsOnlyAtAll(t *testing.T) {
 func TestFormatFailedRecipientsRedactionLevels(t *testing.T) {
 	aci := uuid.New()
 	c := New(Credentials{})
-	c.CacheUser(&User{
-		ACI:         aci.String(),
+
+	// Simulate real contact loaded via recipientToUser where r.Nickname carries
+	// the private address-book real name into User.Username.
+	u := recipientToUser(&types.Recipient{
+		ACI:         aci,
+		E164:        "+15551234567",
+		Nickname:    "Alice PrivateNickname",
 		ContactName: "Alice Realname",
-		ProfileName: "Alice Profile",
-		Username:    "alice.01",
-		PhoneNumber: "+15551234567",
-	})
+	}, nil)
+	if u == nil {
+		t.Fatal("recipientToUser returned nil")
+	}
+
+	c.CacheUser(u)
 
 	failures := []signalmeow.FailedSendResult{{
 		Recipient: libsignalgo.NewACIServiceID(aci),
@@ -109,28 +120,20 @@ func TestFormatFailedRecipientsRedactionLevels(t *testing.T) {
 		t.Fatalf("off level should keep contact name and error: %q", out)
 	}
 
-	// "content": contact/profile/phone and error redacted; non-PII username kept.
-	c.SetRedactMessageLogs("content")
+	// "content": contact name, private nickname (Username), phone, and error all redacted; opaque ACI kept.
+	for _, lvl := range []string{"content", "users", "all"} {
+		c.SetRedactMessageLogs(lvl)
 
-	out = c.formatFailedRecipients(failures)
-	if strings.Contains(out, "Alice Realname") || strings.Contains(out, "+15551234567") || strings.Contains(out, "delivery-error-detail") {
-		t.Fatalf("content level leaked PII or error: %q", out)
-	}
+		out = c.formatFailedRecipients(failures)
+		for _, leaked := range []string{"Alice Realname", "Alice PrivateNickname", "+15551234567", "delivery-error-detail"} {
+			if strings.Contains(out, leaked) {
+				t.Fatalf("level %q leaked %q: %q", lvl, leaked, out)
+			}
+		}
 
-	if !strings.Contains(out, "alice.01") {
-		t.Fatalf("content level should retain Signal username: %q", out)
-	}
-
-	// "users": username redacted too; opaque ACI preserved.
-	c.SetRedactMessageLogs("users")
-
-	out = c.formatFailedRecipients(failures)
-	if strings.Contains(out, "alice.01") || strings.Contains(out, "Alice Realname") || strings.Contains(out, "delivery-error-detail") {
-		t.Fatalf("users level leaked username/PII/error: %q", out)
-	}
-
-	if !strings.Contains(out, aci.String()) {
-		t.Fatalf("users level should preserve opaque ACI: %q", out)
+		if !strings.Contains(out, aci.String()) {
+			t.Fatalf("level %q should preserve opaque ACI: %q", lvl, out)
+		}
 	}
 }
 
@@ -147,4 +150,75 @@ func TestLogAPICallRedactsErrorAtContent(t *testing.T) {
 	if strings.Contains(out, "secret-path") || !strings.Contains(out, "RetrieveProfile #0 failed") || !strings.Contains(out, "[redacted,") {
 		t.Fatalf("expected redacted API error log, got %q", out)
 	}
+}
+
+func TestSignalRedactionAllocations(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping allocation assertions in short mode")
+	}
+
+	c := New(Credentials{})
+	c.rootAPILogger.SetOutput(io.Discard)
+	c.rootAPILogger.SetLevel(logrus.ErrorLevel)
+	c.SetRedactMessageLogs("all")
+
+	start := time.Now()
+
+	allocs := testing.AllocsPerRun(100, func() {
+		c.logAPICallOnly("RetrieveProfile", 0, start, nil)
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled logAPICallOnly allocated %.1f times, want 0", allocs)
+	}
+
+	w := logrusWriter{wsEntry: c.logger, apiEntry: c.apiLogger, closing: &c.closing, redactLogs: &c.redactLogs}
+	payload := []byte(`{"level":"debug","message":"raw secret payload"}`)
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_, _ = w.WriteLevel(zerolog.DebugLevel, payload)
+	})
+	if allocs != 0 {
+		t.Fatalf("disabled logrusWriter.WriteLevel allocated %.1f times, want 0", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = w.formatLine(payload)
+	})
+	if allocs > 1 {
+		t.Fatalf("logrusWriter.formatLine(all) allocated %.1f times, want <= 1", allocs)
+	}
+
+	allocs = testing.AllocsPerRun(100, func() {
+		_ = redactPayloadBytes(98765)
+	})
+	if allocs > 1 {
+		t.Fatalf("redactPayloadBytes allocated %.1f times, want <= 1", allocs)
+	}
+}
+
+func TestSignalSetRedactMessageLogsConcurrent(t *testing.T) {
+	c := New(Credentials{})
+	c.rootLogger.SetOutput(io.Discard)
+	c.rootAPILogger.SetOutput(io.Discard)
+	c.SetLogAPICalls("trace")
+
+	zlog := newSessionZerologger(c.logger, c.apiLogger, &c.closing, &c.redactLogs)
+	levels := []string{"off", "content", "users", "all"}
+
+	var wg sync.WaitGroup
+	for g := range 4 {
+		wg.Add(1)
+
+		go func(id int) {
+			defer wg.Done()
+
+			for i := range 100 {
+				c.SetRedactMessageLogs(levels[(id+i)%len(levels)])
+				zlog.Trace().Str("raw_data", "secret").Msg("event")
+				c.logAPICallOnly("RetrieveProfile", 0, time.Now(), nil)
+			}
+		}(g)
+	}
+
+	wg.Wait()
 }

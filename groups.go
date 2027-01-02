@@ -138,7 +138,7 @@ func (c *Client) SyncGroups(ctx context.Context) {
 		}
 
 		_, fetchErr := c.FetchGroup(syncCtx, gid)
-		if fetchErr != nil {
+		if fetchErr != nil && c.debugEnabled() {
 			c.logger.Debugf("FetchGroup(%s) failed: %v", gid, c.redactErr(fetchErr))
 		}
 	}
@@ -168,7 +168,7 @@ func (c *Client) RefreshGroups(ctx context.Context) {
 
 			if isGroupForbiddenOrNotFound(err) {
 				c.handleGroupRemoved(id, "")
-			} else {
+			} else if c.debugEnabled() {
 				c.logger.Debugf("RefreshGroups FetchGroup(%s) failed: %v", id, c.redactErr(err))
 			}
 
@@ -223,7 +223,9 @@ func (c *Client) storedGroupIDs(ctx context.Context) []string {
 
 	rows, err := rawDB.QueryContext(ctx, `SELECT group_identifier FROM signalmeow_groups WHERE account_id=?`, me.ACI)
 	if err != nil {
-		c.logger.Debugf("query signalmeow_groups failed: %v", c.redactErr(err))
+		if c.debugEnabled() {
+			c.logger.Debugf("query signalmeow_groups failed: %v", c.redactErr(err))
+		}
 
 		return nil
 	}
@@ -243,7 +245,7 @@ func (c *Client) storedGroupIDs(ctx context.Context) []string {
 	}
 
 	rowsErr := rows.Err()
-	if rowsErr != nil {
+	if rowsErr != nil && c.debugEnabled() {
 		c.logger.Debugf("iterate signalmeow_groups failed: %v", c.redactErr(rowsErr))
 	}
 
@@ -695,7 +697,7 @@ func (c *Client) refreshGroupAfterLocalChange(ctx context.Context, groupID strin
 	if fetchErr != nil {
 		if isGroupForbiddenOrNotFound(fetchErr) {
 			c.handleGroupRemoved(groupID, actorACI)
-		} else {
+		} else if c.debugEnabled() {
 			c.logger.Debugf("FetchGroup(%s) after update failed: %v", groupID, c.redactErr(fetchErr))
 		}
 

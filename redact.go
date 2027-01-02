@@ -3,10 +3,11 @@
 package signalclient
 
 import (
-	"errors"
 	"strconv"
 	"strings"
 	"sync/atomic"
+
+	"github.com/sirupsen/logrus"
 )
 
 const (
@@ -15,6 +16,12 @@ const (
 	redactLevelUsers   int32 = 2
 	redactLevelAll     int32 = 3
 )
+
+type redactedBytesError int
+
+func (e redactedBytesError) Error() string {
+	return redactPayloadBytes(int(e))
+}
 
 func parseRedactLogLevel(level string) (int32, bool) {
 	norm := strings.ToLower(strings.TrimSpace(level))
@@ -57,7 +64,13 @@ func redactPayloadBytes(n int) string {
 		n = 0
 	}
 
-	return "[redacted, " + strconv.Itoa(n) + "B]"
+	var buf [32]byte
+
+	b := append(buf[:0], "[redacted, "...)
+	b = strconv.AppendInt(b, int64(n), 10)
+	b = append(b, "B]"...)
+
+	return string(b)
 }
 
 func redactErrValue(level int32, err error) error {
@@ -65,7 +78,7 @@ func redactErrValue(level int32, err error) error {
 		return err
 	}
 
-	return errors.New(redactPayloadBytes(len(err.Error())))
+	return redactedBytesError(len(err.Error()))
 }
 
 func (c *Client) redactLevel() int32 {
@@ -74,6 +87,14 @@ func (c *Client) redactLevel() int32 {
 	}
 
 	return c.redactLogs.Load()
+}
+
+func (c *Client) debugEnabled() bool {
+	return c != nil && entryEnabled(c.logger, logrus.DebugLevel)
+}
+
+func (c *Client) warnEnabled() bool {
+	return c != nil && entryEnabled(c.logger, logrus.WarnLevel)
 }
 
 func (c *Client) redactErr(err error) error {
@@ -91,7 +112,7 @@ func (c *Client) SetRedactMessageLogs(level string) {
 	parsed, ok := parseRedactLogLevel(level)
 	c.redactLogs.Store(parsed)
 
-	if !ok && c.logger != nil {
+	if !ok && c.warnEnabled() {
 		c.logger.Warnf("Failed to parse specified redact-message-logs level '%s': defaulting to 'all'", level)
 	}
 }
